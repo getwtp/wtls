@@ -6,7 +6,9 @@
 
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
+    SanType,
 };
+use std::net::IpAddr;
 use wtls::chain::name_matches;
 use wtls::Roots;
 use wtls::Verifier;
@@ -56,6 +58,30 @@ fn chain_for(names: &[&str]) -> Chain {
 
     let leaf_params =
         CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = leaf_params
+        .signed_by(&leaf_key, &intermediate, &int_key)
+        .unwrap();
+
+    Chain {
+        roots: Roots::from_certs([root.der().to_vec()]).unwrap(),
+        leaf: leaf.der().to_vec(),
+        intermediate: intermediate.der().to_vec(),
+        root: root.der().to_vec(),
+    }
+}
+
+
+/// A root, an intermediate under it, and a leaf naming only an IP address.
+fn chain_for_ip(ip: IpAddr) -> Chain {
+    let (root_params, root_key) = ca(&unique("wtls test root"), true);
+    let root = root_params.self_signed(&root_key).unwrap();
+
+    let (int_params, int_key) = ca(&unique("wtls test intermediate"), true);
+    let intermediate = int_params.signed_by(&int_key, &root, &root_key).unwrap();
+
+    let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf_params.subject_alt_names = vec![SanType::IpAddress(ip)];
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params
         .signed_by(&leaf_key, &intermediate, &int_key)
@@ -301,4 +327,63 @@ fn an_empty_chain_is_refused() {
     let chain = chain_for(&[HOST]);
     let error = chain.roots.verify(HOST, now(), &[], None).unwrap_err();
     assert_eq!(error.message, "server sent no certificate");
+}
+
+#[test]
+fn an_ip_leaf_is_accepted_for_its_own_address() {
+    let chain = chain_for_ip("192.0.2.10".parse().unwrap());
+    chain
+        .roots
+        .verify(
+            "192.0.2.10",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .expect("the address the leaf names");
+}
+
+#[test]
+fn an_ip_leaf_is_refused_for_another_address_in_the_same_subnet() {
+    let chain = chain_for_ip("192.0.2.10".parse().unwrap());
+    let error = chain
+        .roots
+        .verify(
+            "192.0.2.11",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
+}
+
+#[test]
+fn a_v6_host_does_not_match_a_v4_san() {
+    let chain = chain_for_ip("192.0.2.10".parse().unwrap());
+    let error = chain
+        .roots
+        .verify(
+            "2001:db8::10",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
+}
+
+#[test]
+fn a_dns_only_leaf_is_refused_for_an_address_host() {
+    let chain = chain_for(&[HOST]);
+    let error = chain
+        .roots
+        .verify(
+            "192.0.2.10",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
 }
