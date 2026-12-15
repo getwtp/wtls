@@ -139,34 +139,50 @@ impl Client {
     /// the caller feeds the rest later.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.input.extend_from_slice(bytes);
-        while Records::is_complete(&self.input) {
-            let Some((kind, body, used)) = self.records.open(&self.input)? else {
-                break;
-            };
-            self.input.drain(..used);
-            match kind {
-                HANDSHAKE => {
-                    self.messages.extend_from_slice(&body);
-                    self.drain_messages()?;
-                }
-                APPLICATION => self.app.extend_from_slice(&body),
-                ALERT => {
-                    let code = body.first().copied().unwrap_or(0);
-                    self.state = if code == 0 {
-                        State::Closed
-                    } else {
-                        State::Failed
-                    };
-                    self.error = Some(Error::new(code, "the server sent an alert"));
-                }
-                20 => {}
-                other => {
-                    let _ = other;
-                    return Err(self.fail(Error::new(10, "unexpected record type")));
-                }
+        loop {
+            match self.record() {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                // A bad record, a failed handshake message or an untrusted
+                // chain all leave the client in one state: failed, with the
+                // reason kept for whoever asks.
+                Err(error) => return Err(self.fail(error)),
             }
         }
-        Ok(())
+    }
+
+    /// One record, if a whole one is buffered. `false` means "not yet".
+    fn record(&mut self) -> Result<bool, Error> {
+        if !Records::is_complete(&self.input) {
+            return Ok(false);
+        }
+        let Some((kind, body, used)) = self.records.open(&self.input)? else {
+            return Ok(false);
+        };
+        self.input.drain(..used);
+        match kind {
+            HANDSHAKE => {
+                self.messages.extend_from_slice(&body);
+                self.drain_messages()?;
+            }
+            APPLICATION => self.app.extend_from_slice(&body),
+            ALERT => {
+                let code = body.first().copied().unwrap_or(0);
+                let error = Error::new(code, "the server sent an alert");
+                self.state = if code == 0 {
+                    State::Closed
+                } else {
+                    State::Failed
+                };
+                self.error = Some(error.clone());
+                if code != 0 {
+                    return Err(error);
+                }
+            }
+            20 => {}
+            _ => return Err(Error::new(10, "unexpected record type")),
+        }
+        Ok(true)
     }
 
     fn drain_messages(&mut self) -> Result<(), Error> {

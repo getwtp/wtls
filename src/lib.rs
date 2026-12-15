@@ -22,15 +22,18 @@
 //! - HelloRetryRequest: the client offers X25519 and P-256 key shares up front,
 //!   and a server that still wants another group is refused with a clear error.
 //! - Renegotiation (1.3 has none), certificate compression, OCSP stapling
-//!   (the response is parsed only enough to be ignored).
+//!   (the response is parsed only enough to be ignored), and revocation: a
+//!   revoked certificate is trusted until it expires.
 //!
 //! The state machine obeys the same rule as the translator: the host owns time,
 //! randomness and I/O. Nothing here reads a clock or a socket.
 
 #![deny(clippy::all)]
 
+pub mod chain;
 pub mod keys;
 pub mod record;
+pub mod roots;
 pub mod suite;
 pub mod verify;
 
@@ -41,6 +44,7 @@ mod client;
 mod handshake;
 
 pub use client::{Client, Config, Source, State};
+pub use roots::Roots;
 pub use suite::Suite;
 pub use verify::Verifier;
 

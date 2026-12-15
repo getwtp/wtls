@@ -40,14 +40,30 @@ TLS 1.3 client only, one version and one code path.
 | Certificate, CertificateVerify, Finished | done |
 | Application data both directions | done |
 | Two cipher suites, X25519 key exchange, ALPN `http/1.1` | done |
-| Chain validation against webpki roots | **not yet** — `Verifier` trait, `AcceptAny` is test-only |
+| Chain validation against `webpki-roots` | done: name match, expiry, CA checks, path to an anchor |
 | HelloRetryRequest | refused with a clear error: one group is offered |
 | TLS 1.2, resumption, 0-RTT, renegotiation | out of scope |
 
-Chain validation is deliberately the last piece, not the first: the handshake is
-proven against a real server before the trust decision is written, and
-`verify_signature` — the part that proves the peer holds the key it sent — is
-already exercised end to end.
+## What the chain check enforces
+
+One linear path, the one the server sent: no AIA fetching, no alternate paths, no
+cross-signing. Within that:
+
+- the leaf names the host (DNS SANs with one-label wildcards, and IP SANs when
+  the host is an address);
+- every certificate in the path is valid at the host's clock, not the network's;
+- every issuer says `basicConstraints: CA` and, if it carries a `keyUsage`,
+  allows certificate signing;
+- every signature verifies — RSA PKCS#1 v1.5 with SHA-256/384/512, RSA-PSS with
+  SHA-256, ECDSA P-256 and P-384, Ed25519;
+- the path ends at an anchor in the store, by exact subject bytes, or the server
+  sent a root whose subject and key both match one we already trust.
+
+Not enforced, and worth saying out loud rather than implying coverage:
+`pathLenConstraint`, revocation (CRL and OCSP are not consulted), name
+constraints, and IP-address pinning of a root. A chain that needs any of those
+fails safe — it is refused — but a chain that violates them would be accepted.
+That list is the honest boundary of this verifier today.
 
 ## The oracle
 

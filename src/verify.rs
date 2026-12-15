@@ -26,17 +26,6 @@ pub trait Verifier: Send + Sync {
     fn verify(&self, host: &str, now_millis: u64, chain: &[Vec<u8>]) -> Result<(), Error>;
 }
 
-/// Accepts any chain. **Test only**: it exists so the handshake can be proven
-/// against a locally generated certificate before chain validation is written,
-/// and it must never be reachable from the browser path.
-pub struct AcceptAny;
-
-impl Verifier for AcceptAny {
-    fn verify(&self, _host: &str, _now_millis: u64, _chain: &[Vec<u8>]) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
 /// Verifies a CertificateVerify signature with the leaf's public key.
 pub fn verify_signature(
     leaf_der: &[u8],
