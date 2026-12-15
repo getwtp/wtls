@@ -78,6 +78,7 @@ fn a_chain_up_to_a_pinned_root_is_accepted() {
             HOST,
             now(),
             &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
         )
         .expect("a good chain");
 }
@@ -95,6 +96,7 @@ fn a_chain_that_includes_the_root_is_accepted() {
                 chain.intermediate.clone(),
                 chain.root.clone(),
             ],
+            None,
         )
         .expect("a good chain with its root");
 }
@@ -109,6 +111,7 @@ fn a_chain_under_an_unknown_root_is_refused() {
             HOST,
             now(),
             &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
         )
         .unwrap_err();
     assert_eq!(error.message, "no trusted root for this chain");
@@ -123,6 +126,7 @@ fn a_leaf_for_another_host_is_refused() {
             HOST,
             now(),
             &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
         )
         .unwrap_err();
     assert_eq!(error.message, "certificate does not name this host");
@@ -136,7 +140,8 @@ fn a_leaf_without_a_subject_alternative_name_is_refused() {
         .verify(
             HOST,
             now(),
-            &[chain.leaf.clone(), chain.intermediate.clone()]
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None
         )
         .is_err());
 }
@@ -157,15 +162,15 @@ fn a_wildcard_leaf_works_for_a_subdomain_and_not_the_apex() {
     let presented = [chain.leaf.clone(), chain.intermediate.clone()];
     chain
         .roots
-        .verify("a.example.test", now(), &presented)
+        .verify("a.example.test", now(), &presented, None)
         .expect("subdomain");
     assert!(chain
         .roots
-        .verify("example.test", now(), &presented)
+        .verify("example.test", now(), &presented, None)
         .is_err());
     assert!(chain
         .roots
-        .verify("a.b.example.test", now(), &presented)
+        .verify("a.b.example.test", now(), &presented, None)
         .is_err());
 }
 
@@ -182,7 +187,7 @@ fn an_expired_leaf_is_refused() {
 
     let roots = Roots::from_certs([root.der().to_vec()]).unwrap();
     let error = roots
-        .verify(HOST, now(), &[leaf.der().to_vec()])
+        .verify(HOST, now(), &[leaf.der().to_vec()], None)
         .unwrap_err();
     assert_eq!(error.message, "certificate has expired");
 }
@@ -200,7 +205,7 @@ fn a_certificate_that_is_not_valid_yet_is_refused() {
 
     let roots = Roots::from_certs([root.der().to_vec()]).unwrap();
     let error = roots
-        .verify(HOST, now(), &[leaf.der().to_vec()])
+        .verify(HOST, now(), &[leaf.der().to_vec()], None)
         .unwrap_err();
     assert_eq!(error.message, "certificate is not valid yet");
 }
@@ -225,7 +230,12 @@ fn an_issuer_that_is_not_a_ca_is_refused() {
 
     let roots = Roots::from_certs([root.der().to_vec()]).unwrap();
     let error = roots
-        .verify(HOST, now(), &[leaf.der().to_vec(), not_ca.der().to_vec()])
+        .verify(
+            HOST,
+            now(),
+            &[leaf.der().to_vec(), not_ca.der().to_vec()],
+            None,
+        )
         .unwrap_err();
     assert_eq!(error.message, "issuer is not a CA");
 }
@@ -241,9 +251,9 @@ fn a_tampered_intermediate_is_refused() {
 
     let error = chain
         .roots
-        .verify(HOST, now(), &[chain.leaf.clone(), broken])
+        .verify(HOST, now(), &[chain.leaf.clone(), broken], None)
         .unwrap_err();
-    assert_eq!(error.message, "certificate signature did not verify");
+    assert_eq!(error.message, "the signature did not verify");
 }
 
 #[test]
@@ -252,7 +262,12 @@ fn a_path_that_does_not_chain_is_refused() {
     let other = chain_for(&[HOST]);
     let error = one
         .roots
-        .verify(HOST, now(), &[one.leaf.clone(), other.intermediate.clone()])
+        .verify(
+            HOST,
+            now(),
+            &[one.leaf.clone(), other.intermediate.clone()],
+            None,
+        )
         .unwrap_err();
     assert_eq!(error.message, "the chain does not chain");
 }
@@ -268,7 +283,7 @@ fn a_single_leaf_under_a_pinned_root_is_accepted() {
 
     let roots = Roots::from_certs([root.der().to_vec()]).unwrap();
     roots
-        .verify(HOST, now(), &[leaf.der().to_vec()])
+        .verify(HOST, now(), &[leaf.der().to_vec()], None)
         .expect("a leaf signed by the pinned root");
 }
 
@@ -284,6 +299,6 @@ fn the_mozilla_store_is_loaded() {
 #[test]
 fn an_empty_chain_is_refused() {
     let chain = chain_for(&[HOST]);
-    let error = chain.roots.verify(HOST, now(), &[]).unwrap_err();
+    let error = chain.roots.verify(HOST, now(), &[], None).unwrap_err();
     assert_eq!(error.message, "server sent no certificate");
 }

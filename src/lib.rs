@@ -21,9 +21,10 @@
 //! - Session resumption and 0-RTT.
 //! - HelloRetryRequest: the client offers X25519 and P-256 key shares up front,
 //!   and a server that still wants another group is refused with a clear error.
-//! - Renegotiation (1.3 has none), certificate compression, OCSP stapling
-//!   (the response is parsed only enough to be ignored), and revocation: a
-//!   revoked certificate is trusted until it expires.
+//! - Renegotiation (1.3 has none) and certificate compression.
+//! - Fetching revocation: a stapled OCSP response is asked for and checked, but
+//!   a proxy does not open a second connection to a CA, so a server that
+//!   staples nothing is not checked. That is the honest gap, not a hidden one.
 //!
 //! The state machine obeys the same rule as the translator: the host owns time,
 //! randomness and I/O. Nothing here reads a clock or a socket.
@@ -33,6 +34,7 @@
 pub mod abi;
 pub mod chain;
 pub mod keys;
+pub mod ocsp;
 pub mod record;
 pub mod roots;
 pub mod suite;
@@ -42,6 +44,7 @@ pub mod verify;
 mod wasm;
 
 mod client;
+mod der;
 mod handshake;
 
 pub use client::{Client, Config, Source, State};

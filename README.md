@@ -60,7 +60,7 @@ cross-signing. Within that:
   sent a root whose subject and key both match one we already trust.
 
 Not enforced, and worth saying out loud rather than implying coverage:
-`pathLenConstraint`, revocation (CRL and OCSP are not consulted), name
+`pathLenConstraint`, revocation (a stapled OCSP response is checked, see below), name
 constraints, and IP-address pinning of a root. A chain that needs any of those
 fails safe — it is refused — but a chain that violates them would be accepted.
 That list is the honest boundary of this verifier today.
@@ -139,3 +139,25 @@ scope decision, not a size one, so it stays.
 
 `node browser/size.mjs` fails the browser job when the wasm grows past
 **640 KiB**. The number is a decision: raising it is a commit that says why.
+
+## Revocation
+
+The client asks for a stapled OCSP response — `status_request` in the
+ClientHello — and reads it when the server sends one.
+
+- A response that says **revoked** fails the handshake.
+- A response that says good passes, and so does one that cannot be acted on: a
+  bad signature, an expired `nextUpdate`, a serial that is not the leaf's, an
+  unknown status, or a responder certificate the issuer did not mark for OCSP
+  signing. That is the browsers' policy — a staple you cannot use is no worse
+  than no staple — and it keeps a broken staple from breaking a site that would
+  otherwise load.
+- **No staple means no check.** Fetching a CRL or asking a CA directly would
+  mean a second connection from a proxy, which is not what this is, so a server
+  that staples nothing is trusted until its certificate expires.
+
+The responder's signature is the whole of the trust: it is checked with the
+issuer's key, or with a delegated responder certificate the issuer signed that
+carries the OCSP-signing usage. `tests/ocsp.rs` encodes the DER a CA would send,
+including the delegated-responder case, and `example.com` staples a real one
+that this reads as good.

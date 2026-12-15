@@ -23,6 +23,7 @@ const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXT_ALPN: u16 = 16;
 const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_KEY_SHARE: u16 = 51;
+const EXT_STATUS_REQUEST: u16 = 5;
 
 /// What this client can verify. Order is preference.
 const SIGNATURE_ALGORITHMS: [u16; 3] = [
@@ -175,6 +176,17 @@ pub fn client_hello(
         extension(&mut extensions, EXT_KEY_SHARE, &list);
     }
 
+    {
+        // status_request: ask the server to staple its OCSP response. The body
+        // is the type (ocsp), an empty responder list and no request
+        // extensions, which is a client with no preference about who answers.
+        extension(
+            &mut extensions,
+            EXT_STATUS_REQUEST,
+            &[0x01, 0x00, 0x00, 0x00, 0x00],
+        );
+    }
+
     body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
     body.extend_from_slice(&extensions);
     message(CLIENT_HELLO, &body)
@@ -237,6 +249,8 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, Error> {
 
 pub struct CertificateEntry {
     pub der: Vec<u8>,
+    /// The OCSP response the server stapled for this certificate, if any.
+    pub staple: Option<Vec<u8>>,
 }
 
 pub fn parse_certificate(body: &[u8]) -> Result<Vec<CertificateEntry>, Error> {
@@ -246,13 +260,34 @@ pub fn parse_certificate(body: &[u8]) -> Result<Vec<CertificateEntry>, Error> {
     let mut chain = Vec::new();
     while list.remaining() > 0 {
         let der = list.block(3)?.to_vec();
-        list.block(2)?;
-        chain.push(CertificateEntry { der });
+        let mut extensions = Reader::new(list.block(2)?);
+        let mut staple = None;
+        while extensions.remaining() > 0 {
+            let kind = extensions.u16()?;
+            let data = extensions.block(2)?;
+            if kind == EXT_STATUS_REQUEST {
+                staple = Some(parse_staple(data)?);
+            }
+        }
+        chain.push(CertificateEntry { der, staple });
     }
     if chain.is_empty() {
         return Err(Error::new(42, "server sent no certificate"));
     }
     Ok(chain)
+}
+
+/// CertificateStatus { status_type, response<1..2^24-1> }, of which only OCSP
+/// means anything here.
+fn parse_staple(data: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut r = Reader::new(data);
+    if r.u8()? != 1 {
+        return Err(Error::new(
+            42,
+            "the server stapled something that is not OCSP",
+        ));
+    }
+    Ok(r.block(3)?.to_vec())
 }
 
 pub struct CertificateVerify {

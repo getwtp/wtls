@@ -7,9 +7,13 @@
 //! peer holds the key in the certificate it sent.
 
 use p256::ecdsa::VerifyingKey as P256Key;
+use p384::ecdsa::VerifyingKey as P384Key;
 use rsa::pkcs8::DecodePublicKey;
+use rsa::pss::VerifyingKey as PssKey;
 use rsa::signature::Verifier as _;
 use rsa::RsaPublicKey;
+use sha2::digest::const_oid::AssociatedOid;
+use sha2::digest::FixedOutputReset;
 use x509_parser::prelude::*;
 
 use crate::Error;
@@ -20,10 +24,103 @@ pub const RSA_PSS_SHA256: u16 = 0x0804;
 pub const ECDSA_P256_SHA256: u16 = 0x0403;
 pub const ED25519: u16 = 0x0807;
 
+/// The signature algorithms this crate verifies, as the DER contents of their
+/// OID: the bytes a certificate or an OCSP response actually carries, so no
+/// string conversion sits in the comparison.
+pub(crate) const OID_RSA_PKCS1_SHA256: &[u8] =
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+pub(crate) const OID_RSA_PKCS1_SHA384: &[u8] =
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+pub(crate) const OID_RSA_PKCS1_SHA512: &[u8] =
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+pub(crate) const OID_RSA_PSS_SHA256: &[u8] =
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+pub(crate) const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+pub(crate) const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+pub(crate) const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+/// The SHA-1 hash OID, which is what an OCSP CertID names its issuer with.
+pub(crate) const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+
 /// Whether a server's chain is acceptable. Kept as a trait because the test
 /// needs to pin its own root, and because a real verifier is a policy decision.
 pub trait Verifier: Send + Sync {
-    fn verify(&self, host: &str, now_millis: u64, chain: &[Vec<u8>]) -> Result<(), Error>;
+    /// `staple` is the OCSP response the server sent with its certificate, if
+    /// it sent one. A verifier that cannot act on it still has to decide.
+    fn verify(
+        &self,
+        host: &str,
+        now_millis: u64,
+        chain: &[Vec<u8>],
+        staple: Option<&[u8]>,
+    ) -> Result<(), Error>;
+}
+
+/// Checks one signature over `message` with the key in `spki`, and refuses an
+/// algorithm it does not name rather than guessing at it. A certificate's own
+/// signature and an OCSP response's are the same problem, so they share this.
+pub(crate) fn verify_signed(
+    spki: &[u8],
+    algorithm: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    match algorithm {
+        OID_RSA_PKCS1_SHA256 => rsa_pkcs1::<sha2::Sha256>(spki, message, signature),
+        OID_RSA_PKCS1_SHA384 => rsa_pkcs1::<sha2::Sha384>(spki, message, signature),
+        OID_RSA_PKCS1_SHA512 => rsa_pkcs1::<sha2::Sha512>(spki, message, signature),
+        OID_RSA_PSS_SHA256 => rsa_pss::<sha2::Sha256>(spki, message, signature),
+        OID_ECDSA_SHA256 => {
+            let key = P256Key::from_public_key_der(spki)
+                .map_err(|_| Error::new(42, "the key is not P-256"))?;
+            let sig = p256::ecdsa::Signature::from_der(signature)
+                .map_err(|_| Error::new(42, "malformed ECDSA signature"))?;
+            key.verify(message, &sig)
+                .map_err(|_| Error::new(42, "the signature did not verify"))
+        }
+        OID_ECDSA_SHA384 => {
+            let key = P384Key::from_public_key_der(spki)
+                .map_err(|_| Error::new(42, "the key is not P-384"))?;
+            let sig = p384::ecdsa::Signature::from_der(signature)
+                .map_err(|_| Error::new(42, "malformed ECDSA signature"))?;
+            key.verify(message, &sig)
+                .map_err(|_| Error::new(42, "the signature did not verify"))
+        }
+        OID_ED25519 => {
+            let key = ed25519_dalek::VerifyingKey::from_public_key_der(spki)
+                .map_err(|_| Error::new(42, "the key is not Ed25519"))?;
+            let sig = ed25519_dalek::Signature::from_slice(signature)
+                .map_err(|_| Error::new(42, "malformed Ed25519 signature"))?;
+            ed25519_dalek::Verifier::verify(&key, message, &sig)
+                .map_err(|_| Error::new(42, "the signature did not verify"))
+        }
+        _ => Err(Error::new(42, "signed with an algorithm we do not verify")),
+    }
+}
+
+fn rsa_key(spki: &[u8]) -> Result<RsaPublicKey, Error> {
+    RsaPublicKey::from_public_key_der(spki).map_err(|_| Error::new(42, "the key is not RSA"))
+}
+
+fn rsa_pkcs1<D>(spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error>
+where
+    D: sha2::Digest + AssociatedOid,
+{
+    let key = rsa::pkcs1v15::VerifyingKey::<D>::new(rsa_key(spki)?);
+    let sig = rsa::pkcs1v15::Signature::try_from(signature)
+        .map_err(|_| Error::new(42, "malformed RSA signature"))?;
+    key.verify(message, &sig)
+        .map_err(|_| Error::new(42, "the signature did not verify"))
+}
+
+fn rsa_pss<D>(spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error>
+where
+    D: sha2::Digest + FixedOutputReset,
+{
+    let key = PssKey::<D>::new(rsa_key(spki)?);
+    let sig = rsa::pss::Signature::try_from(signature)
+        .map_err(|_| Error::new(42, "malformed RSA-PSS signature"))?;
+    key.verify(message, &sig)
+        .map_err(|_| Error::new(42, "the signature did not verify"))
 }
 
 /// Verifies a CertificateVerify signature with the leaf's public key.

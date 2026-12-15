@@ -57,6 +57,7 @@ pub struct Client {
     ephemeral: StaticSecret,
     suite: Option<Suite>,
     chain: Vec<Vec<u8>>,
+    staple: Option<Vec<u8>>,
     messages: Vec<u8>,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -86,6 +87,7 @@ impl Client {
             ephemeral,
             suite: None,
             chain: Vec::new(),
+            staple: None,
             messages: Vec::new(),
             input: Vec::new(),
             output: Vec::new(),
@@ -109,6 +111,12 @@ impl Client {
     /// that one was.
     pub fn peer_chain(&self) -> &[Vec<u8>] {
         &self.chain
+    }
+
+    /// The OCSP response the server stapled, as DER, when it sent one. A host
+    /// can report what the CA said instead of only that it was believed.
+    pub fn staple(&self) -> Option<&[u8]> {
+        self.staple.as_deref()
     }
 
     pub fn error(&self) -> Option<&Error> {
@@ -226,12 +234,14 @@ impl Client {
             }
             handshake::CERTIFICATE => {
                 let chain = handshake::parse_certificate(body)?;
+                self.staple = chain.first().and_then(|entry| entry.staple.clone());
                 self.chain = chain.into_iter().map(|entry| entry.der).collect();
                 self.transcript.update(message);
                 self.config.verifier.verify(
                     &self.config.host,
                     self.config.source.now_millis(),
                     &self.chain,
+                    self.staple.as_deref(),
                 )
             }
             handshake::CERTIFICATE_VERIFY => {
