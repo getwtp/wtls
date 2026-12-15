@@ -60,18 +60,22 @@ impl Records {
     /// allows exactly this, and a middlebox that sees 0x0303 on a ClientHello
     /// is entitled to take it for a 1.2 handshake.
     pub fn seal_plain(&self, content_type: u8, body: &[u8], out: &mut Vec<u8>) {
-        out.push(content_type);
-        out.extend_from_slice(&[0x03, 0x01]);
-        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        out.extend_from_slice(body);
+        frame(content_type, 0x01, body, out);
     }
 
     /// A protected record. `content_type` rides inside the plaintext.
-    pub fn seal(&mut self, content_type: u8, body: &[u8], out: &mut Vec<u8>) {
+    ///
+    /// All of it or none of it: a seal that fails leaves `out` and the
+    /// sequence number exactly as they were. A record the peer could not
+    /// authenticate is worse than no record and a closed connection, and an
+    /// empty record is worse than both, because it arrives as valid.
+    pub fn seal(&mut self, content_type: u8, body: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         let Some(direction) = self.write.as_mut() else {
             self.seal_plain(content_type, body, out);
-            return;
+            return Ok(());
         };
+        let mut framed = Vec::with_capacity(body.len() + RECORD_OVERHEAD + 16);
+        let mut seq = direction.seq;
         for chunk in body.chunks(MAX_PLAINTEXT) {
             let mut inner = Vec::with_capacity(chunk.len() + 1);
             inner.extend_from_slice(chunk);
@@ -81,12 +85,15 @@ impl Records {
             header[0] = APPLICATION;
             header[1..3].copy_from_slice(&[0x03, 0x03]);
             header[3..].copy_from_slice(&(record_len as u16).to_be_bytes());
-            let nonce = direction.keys.nonce(direction.seq);
-            direction.seq += 1;
-            let sealed = aead_seal(&direction.keys, &nonce, &inner, &header);
-            out.extend_from_slice(&header);
-            out.extend_from_slice(&sealed);
+            let nonce = direction.keys.nonce(seq);
+            let sealed = aead_seal(&direction.keys, &nonce, &inner, &header)?;
+            framed.extend_from_slice(&header);
+            framed.extend_from_slice(&sealed);
+            seq += 1;
         }
+        direction.seq = seq;
+        out.extend_from_slice(&framed);
+        Ok(())
     }
 
     /// Decrypts one record. Returns `(content_type, plaintext)` and consumes
@@ -138,18 +145,30 @@ impl Default for Records {
     }
 }
 
-fn aead_seal(keys: &TrafficKeys, nonce: &[u8; 12], inner: &[u8], aad: &[u8]) -> Vec<u8> {
+fn aead_seal(
+    keys: &TrafficKeys,
+    nonce: &[u8; 12],
+    inner: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, Error> {
     let nonce = GenericArray::from_slice(nonce);
     let payload = Payload { msg: inner, aad };
-    match keys.suite {
+    let sealed = match keys.suite {
         Suite::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&keys.key)
-            .expect("key length matches the suite")
+            .map_err(|_| Error::new(80, "the traffic key does not match the suite"))?
             .encrypt(nonce, payload),
         Suite::Chacha20Poly1305Sha256 => ChaCha20Poly1305::new_from_slice(&keys.key)
-            .expect("key length matches the suite")
+            .map_err(|_| Error::new(80, "the traffic key does not match the suite"))?
             .encrypt(nonce, payload),
-    }
-    .unwrap_or_default()
+    };
+    sealed.map_err(|_| Error::new(80, "the record could not be sealed"))
+}
+
+fn frame(content_type: u8, version: u8, body: &[u8], out: &mut Vec<u8>) {
+    out.push(content_type);
+    out.extend_from_slice(&[0x03, version]);
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(body);
 }
 
 fn aead_open(

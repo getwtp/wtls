@@ -136,15 +136,21 @@ impl Client {
         if self.state != State::Established {
             return Err(Error::new(80, "the handshake is not finished"));
         }
-        self.records.seal(APPLICATION, plaintext, &mut self.output);
-        Ok(())
+        match self.records.seal(APPLICATION, plaintext, &mut self.output) {
+            Ok(()) => Ok(()),
+            // Data that could not be sealed is data the peer will never read
+            // intact: the connection ends rather than carrying on as if it
+            // had been sent.
+            Err(error) => Err(self.fail(error)),
+        }
     }
 
     pub fn close(&mut self) {
         if self.state == State::Established {
-            let mut out = std::mem::take(&mut self.output);
-            self.records.seal(ALERT, &[0, 0], &mut out);
-            self.output = out;
+            if let Err(error) = self.records.seal(ALERT, &[0, 0], &mut self.output) {
+                self.fail(error);
+                return;
+            }
         }
         self.state = State::Closed;
     }
@@ -299,13 +305,15 @@ impl Client {
         let verify_data = self.schedule.client_finished(&self.transcript_hash());
         let reply = handshake::message(FINISHED, &verify_data);
         self.transcript.update(&reply);
-        self.records.seal(HANDSHAKE, &reply, &mut self.output);
+        self.records.seal(HANDSHAKE, &reply, &mut self.output)?;
         self.records.install_write(client);
         self.records.install_read(server);
         self.state = State::Established;
         Ok(())
     }
 
+    /// The one place the client gives up: the state becomes `Failed` and the
+    /// reason is kept, so a host can say why rather than only that it ended.
     fn fail(&mut self, error: Error) -> Error {
         self.state = State::Failed;
         self.error = Some(error.clone());

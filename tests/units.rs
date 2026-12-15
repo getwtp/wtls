@@ -17,7 +17,7 @@ fn a_record_round_trips_through_the_cipher() {
     let mut write = Records::new();
     write.install_write(traffic(7));
     let mut out = Vec::new();
-    write.seal(APPLICATION, b"hello", &mut out);
+    write.seal(APPLICATION, b"hello", &mut out).unwrap();
     assert_eq!(out[0], APPLICATION, "the outer type hides the inner one");
     assert_ne!(&out[5..], b"hello", "the body is not plaintext on the wire");
 
@@ -34,7 +34,7 @@ fn a_tampered_record_fails_authentication() {
     let mut write = Records::new();
     write.install_write(traffic(7));
     let mut out = Vec::new();
-    write.seal(ALERT, b"hi", &mut out);
+    write.seal(ALERT, b"hi", &mut out).unwrap();
     let last = out.len() - 1;
     out[last] ^= 0x01;
 
@@ -48,7 +48,7 @@ fn a_record_under_the_wrong_key_fails_authentication() {
     let mut write = Records::new();
     write.install_write(traffic(7));
     let mut out = Vec::new();
-    write.seal(APPLICATION, b"hi", &mut out);
+    write.seal(APPLICATION, b"hi", &mut out).unwrap();
 
     let mut read = Records::new();
     read.install_read(traffic(8));
@@ -60,10 +60,10 @@ fn the_second_record_does_not_verify_as_the_first() {
     let mut write = Records::new();
     write.install_write(traffic(7));
     let mut out = Vec::new();
-    write.seal(APPLICATION, b"one", &mut out);
+    write.seal(APPLICATION, b"one", &mut out).unwrap();
     let first = out.clone();
     out.clear();
-    write.seal(APPLICATION, b"one", &mut out);
+    write.seal(APPLICATION, b"one", &mut out).unwrap();
     assert_ne!(first, out, "the sequence number is in the nonce");
     assert_eq!(first.len(), out.len());
 }
@@ -73,7 +73,7 @@ fn a_partial_record_waits_for_the_rest() {
     let mut write = Records::new();
     write.install_write(traffic(7));
     let mut out = Vec::new();
-    write.seal(APPLICATION, b"hello", &mut out);
+    write.seal(APPLICATION, b"hello", &mut out).unwrap();
     assert!(!Records::is_complete(&out[..4]));
     assert!(!Records::is_complete(&out[..out.len() - 1]));
     assert!(Records::is_complete(&out));
@@ -98,6 +98,46 @@ fn the_nonce_end_carries_the_sequence_number() {
     assert_eq!(keys.nonce(0), keys.iv);
     assert_ne!(keys.nonce(1), keys.iv);
     assert_ne!(keys.nonce(1), keys.nonce(2));
+}
+
+#[test]
+fn a_seal_that_fails_writes_no_record() {
+    let mut records = Records::new();
+    records.install_write(keys::TrafficKeys {
+        key: vec![7u8; 15],
+        iv: [0u8; 12],
+        suite: Suite::Aes128GcmSha256,
+    });
+    let mut out = Vec::new();
+    let error = records.seal(APPLICATION, b"hello", &mut out).unwrap_err();
+    assert_eq!(
+        error,
+        Error::new(80, "the traffic key does not match the suite")
+    );
+    assert!(out.is_empty(), "a record that did not seal is not a record");
+}
+
+#[test]
+fn a_failed_seal_does_not_consume_a_sequence_number() {
+    let mut broken = Records::new();
+    broken.install_write(keys::TrafficKeys {
+        key: vec![7u8; 15],
+        iv: traffic(7).iv,
+        suite: Suite::Aes128GcmSha256,
+    });
+    let mut out = Vec::new();
+    assert!(broken.seal(APPLICATION, b"one", &mut out).is_err());
+    broken.install_write(traffic(7));
+    broken.seal(APPLICATION, b"one", &mut out).unwrap();
+
+    let mut straight = Records::new();
+    straight.install_write(traffic(7));
+    let mut expected = Vec::new();
+    straight.seal(APPLICATION, b"one", &mut expected).unwrap();
+    assert_eq!(
+        out, expected,
+        "the failed record is neither on the wire nor in the sequence"
+    );
 }
 
 #[test]
