@@ -28,3 +28,13 @@ getrandom = { version = "0.2", features = ["custom"] }
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = "0.13"
+
+[profile.release]
+# The wasm is shipped to a browser tab, so it is measured in what it costs a
+# reader on a slow link, not in how fast it verifies a signature. The handshake
+# is dominated by the network anyway.
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

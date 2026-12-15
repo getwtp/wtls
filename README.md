@@ -119,3 +119,23 @@ over a WTP stream, and a `secureChannel` wraps the same stream in a `Tls`
 session. The worker speaks to a channel, so a page over `https://` and a page
 over `http://` take the same path through it, and `node browser/test.mjs` loads
 a real `https://example.com/` to prove it.
+
+## Size
+
+`wtls.wasm` is **596 KiB** (610,803 bytes) built with the release profile in
+[Cargo.toml](Cargo.toml): `opt-level = "z"`, fat LTO, one codegen unit, abort
+panics, stripped. Without that profile the same code is 879,928 bytes, so the
+profile buys 31% of the budget for nothing.
+
+The Mozilla root store is 52 KiB of what is left, 112 anchors. The code is
+the verifiers: the single biggest item is P-384, over 100 KiB of fiat arithmetic
+for the field and the scalar, then P-256, RSA PKCS#1 and PSS, Ed25519, and the
+DER and X.509 parsers underneath them. The store's share is measured by building
+with it stubbed out; the rest by `twiggy top` on a build that keeps its names.
+
+P-384 is the obvious lever if the budget ever tightens, at the cost of refusing a
+chain signed by a P-384 CA with a clear error instead of verifying it. That is a
+scope decision, not a size one, so it stays.
+
+`node browser/size.mjs` fails the browser job when the wasm grows past
+**640 KiB**. The number is a decision: raising it is a commit that says why.
