@@ -281,6 +281,15 @@ impl Client {
         }
         peer.copy_from_slice(&hello.public_key);
         let shared = self.ephemeral.diffie_hellman(&PublicKey::from(peer));
+        // RFC 8446 §7.4.2: a key share that forces the shared secret to zero
+        // has contributed nothing, so every secret derived from it would be a
+        // constant. The eight low-order points do exactly this.
+        if !shared.was_contributory() {
+            return Err(Error::new(
+                47,
+                "the server's key share is a low-order point",
+            ));
+        }
         let transcript = self.transcript_hash();
         let (client, server) = self
             .schedule

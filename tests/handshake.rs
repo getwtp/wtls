@@ -296,6 +296,28 @@ fn a_client_that_does_not_trust_the_server_stops_at_the_certificate() {
 }
 
 #[test]
+fn a_key_share_that_forces_a_zero_secret_is_refused() {
+    let (mut client, _) = pair();
+    client.take_output();
+
+    // The all-zero point is one of the eight low-order points: X25519 with it
+    // gives back the all-zero shared secret, so every key derived from it is a
+    // constant an observer of the handshake already knows.
+    let fed = client.feed(&cleartext(&server_hello(0x0304, &[0u8; 32])));
+    assert!(fed.is_err(), "a shared secret of zero is not a secret");
+    assert_eq!(client.state(), State::Failed);
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((47, "the server's key share is a low-order point"))
+    );
+    assert_eq!(
+        client.take_output(),
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x2f],
+        "illegal_parameter, in the clear, because no key exists yet"
+    );
+}
+
+#[test]
 fn a_refused_server_hello_is_an_alert_the_peer_can_read() {
     let (mut client, _) = pair();
     client.take_output();
