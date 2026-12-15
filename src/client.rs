@@ -141,14 +141,14 @@ impl Client {
             // Data that could not be sealed is data the peer will never read
             // intact: the connection ends rather than carrying on as if it
             // had been sent.
-            Err(error) => Err(self.fail(error)),
+            Err(error) => Err(self.abort(error)),
         }
     }
 
     pub fn close(&mut self) {
         if self.state == State::Established {
             if let Err(error) = self.records.seal(ALERT, &[0, 0], &mut self.output) {
-                self.fail(error);
+                self.abort(error);
                 return;
             }
         }
@@ -166,8 +166,8 @@ impl Client {
                 Ok(false) => return Ok(()),
                 // A bad record, a failed handshake message or an untrusted
                 // chain all leave the client in one state: failed, with the
-                // reason kept for whoever asks.
-                Err(error) => return Err(self.fail(error)),
+                // reason kept for whoever asks and sent to the peer.
+                Err(error) => return Err(self.abort(error)),
             }
         }
     }
@@ -312,11 +312,21 @@ impl Client {
         Ok(())
     }
 
-    /// The one place the client gives up: the state becomes `Failed` and the
-    /// reason is kept, so a host can say why rather than only that it ended.
-    fn fail(&mut self, error: Error) -> Error {
+    /// The one place the client gives up. The state becomes `Failed`, the
+    /// reason is kept for the host, and the peer is told with a fatal alert —
+    /// sealed if the handshake has keys, in the clear if it does not. A peer
+    /// that sent the alert first is not answered: it already knows.
+    ///
+    /// An alert that cannot itself be sealed is not a second failure; the
+    /// record layer leaves nothing behind for it, and the connection is over
+    /// either way.
+    fn abort(&mut self, error: Error) -> Error {
+        if self.state == State::Failed {
+            return error;
+        }
         self.state = State::Failed;
         self.error = Some(error.clone());
+        let _ = self.records.seal_alert(error.alert, &mut self.output);
         error
     }
 

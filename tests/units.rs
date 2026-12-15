@@ -141,6 +141,30 @@ fn a_failed_seal_does_not_consume_a_sequence_number() {
 }
 
 #[test]
+fn an_alert_before_the_keys_is_clear_and_after_them_is_not() {
+    let mut records = Records::new();
+    let mut out = Vec::new();
+    records.seal_alert(40, &mut out).unwrap();
+    assert_eq!(
+        out,
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28],
+        "a fatal handshake_failure, in the clear, at the record version 1.3 wants"
+    );
+
+    let mut records = Records::new();
+    records.install_write(traffic(7));
+    let mut sealed = Vec::new();
+    records.seal_alert(40, &mut sealed).unwrap();
+    assert_eq!(sealed[0], APPLICATION, "an alert with keys is protected");
+
+    let mut read = Records::new();
+    read.install_read(traffic(7));
+    let (kind, plain, _) = read.open(&sealed).unwrap().unwrap();
+    assert_eq!(kind, ALERT);
+    assert_eq!(plain, [2, 40]);
+}
+
+#[test]
 fn finished_depends_on_the_transcript() {
     let mut schedule = keys::Schedule::new();
     let suite = Suite::Aes128GcmSha256;

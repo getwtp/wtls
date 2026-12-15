@@ -52,7 +52,8 @@ pub use roots::Roots;
 pub use suite::Suite;
 pub use verify::Verifier;
 
-/// A protocol error. `code` is an alert description when one goes on the wire.
+/// A protocol error. `alert` is the description the peer is sent when the
+/// connection aborts over this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub alert: u8,

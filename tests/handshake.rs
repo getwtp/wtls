@@ -88,6 +88,46 @@ fn pair() -> (Client, ServerConnection) {
     (client_trusting(&anchor), server)
 }
 
+/// A ServerHello as a server could send it, in the clear, with whatever key
+/// share and version the test wants.
+fn server_hello(version: u16, key_share: &[u8]) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02]);
+    extensions.extend_from_slice(&version.to_be_bytes());
+    extensions.extend_from_slice(&[0x00, 0x33]);
+    extensions.extend_from_slice(&((key_share.len() + 4) as u16).to_be_bytes());
+    extensions.extend_from_slice(&[0x00, 0x1d]);
+    extensions.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(key_share);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x13, 0x01]);
+    body.push(0);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut message = vec![2];
+    message.extend_from_slice(&[
+        (body.len() >> 16) as u8,
+        (body.len() >> 8) as u8,
+        body.len() as u8,
+    ]);
+    message.extend_from_slice(&body);
+    message
+}
+
+/// A handshake message in a cleartext record, which is how a ServerHello
+/// arrives before any key exists.
+fn cleartext(message: &[u8]) -> Vec<u8> {
+    let mut out = vec![22, 0x03, 0x03];
+    out.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    out.extend_from_slice(message);
+    out
+}
+
 /// Moves every byte each side wants to send to the other, until nothing moves.
 fn drive(client: &mut Client, server: &mut ServerConnection) {
     for _ in 0..32 {
@@ -252,5 +292,108 @@ fn a_client_that_does_not_trust_the_server_stops_at_the_certificate() {
     assert_eq!(
         client.error().map(|e| e.message),
         Some("no trusted root for this chain")
+    );
+}
+
+#[test]
+fn a_refused_server_hello_is_an_alert_the_peer_can_read() {
+    let (mut client, _) = pair();
+    client.take_output();
+
+    // TLS 1.2 selected: this client offers one version, so the peer is told
+    // protocol_version rather than watching a stream end.
+    let fed = client.feed(&cleartext(&server_hello(0x0303, &[7u8; 32])));
+    assert!(fed.is_err());
+    assert_eq!(client.error().map(|e| e.alert), Some(70));
+    assert_eq!(
+        client.take_output(),
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46],
+        "a fatal alert record with protocol_version in it"
+    );
+}
+
+#[test]
+fn a_record_that_does_not_authenticate_is_an_alert_the_server_can_read() {
+    let (mut client, mut server) = pair();
+    drive(&mut client, &mut server);
+
+    server
+        .writer()
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+        .unwrap();
+    let mut back = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut back).unwrap();
+    }
+    let last = back.len() - 1;
+    back[last] ^= 0x01;
+
+    assert!(client.feed(&back).is_err());
+    assert_eq!(client.error().map(|e| e.alert), Some(20), "bad_record_mac");
+    assert_eq!(client.state(), State::Failed);
+
+    let alert = client.take_output();
+    assert_eq!(alert[0], 23, "an alert after the handshake is protected");
+
+    // The oracle reads what we sent: rustls names the alert this client
+    // refused the record with.
+    let mut cursor = alert.as_slice();
+    while server.read_tls(&mut cursor).unwrap() > 0 {}
+    let error = server.process_new_packets().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            rustls::Error::AlertReceived(rustls::AlertDescription::BadRecordMac)
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_chain_the_client_refuses_is_an_alert_the_server_can_read() {
+    let (mut server, _) = certified();
+    let mut client = client_trusting(&unrelated_root());
+    let out = client.take_output();
+    let mut cursor = out.as_slice();
+    while server.read_tls(&mut cursor).unwrap() > 0 {}
+    server.process_new_packets().unwrap();
+    let mut back = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut back).unwrap();
+    }
+
+    assert!(client.feed(&back).is_err());
+    assert_eq!(client.error().map(|e| e.alert), Some(42), "bad_certificate");
+
+    let alert = client.take_output();
+    assert_eq!(
+        alert[0], 23,
+        "the handshake keys are installed, so the alert is protected"
+    );
+    let mut cursor = alert.as_slice();
+    while server.read_tls(&mut cursor).unwrap() > 0 {}
+    let error = server.process_new_packets().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate)
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_alert_from_the_server_is_not_answered() {
+    let (mut client, _) = pair();
+    client.take_output();
+
+    // The peer has already said what went wrong; a second alert would be a
+    // reply to a connection that is over.
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+    assert!(client.feed(&alert).is_err());
+    assert_eq!(client.state(), State::Failed);
+    assert!(
+        client.take_output().is_empty(),
+        "nothing goes back to a peer that has already aborted"
     );
 }

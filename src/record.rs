@@ -63,6 +63,18 @@ impl Records {
         frame(content_type, 0x01, body, out);
     }
 
+    /// A fatal alert. In the clear before the handshake has keys, protected
+    /// after: RFC 8446 §5.1 spends 0x0301 on the initial ClientHello and wants
+    /// 0x0303 on every other record sent without keys.
+    pub fn seal_alert(&mut self, description: u8, out: &mut Vec<u8>) -> Result<(), Error> {
+        let body = [2, description];
+        if self.encrypted() {
+            return self.seal(ALERT, &body, out);
+        }
+        frame(ALERT, 0x03, &body, out);
+        Ok(())
+    }
+
     /// A protected record. `content_type` rides inside the plaintext.
     ///
     /// All of it or none of it: a seal that fails leaves `out` and the
