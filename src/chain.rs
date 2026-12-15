@@ -15,7 +15,7 @@ use x509_parser::prelude::*;
 
 use crate::ocsp;
 use crate::roots::Roots;
-use crate::verify::{verify_signed, Verifier};
+use crate::verify::{verify_certificate, Verifier};
 use crate::Error;
 
 impl Verifier for Roots {
@@ -47,7 +47,7 @@ impl Verifier for Roots {
                 return Err(Error::new(42, "the chain does not chain"));
             }
             check_issuer(parent)?;
-            verify_with_spki(parent.tbs_certificate.subject_pki.raw, child)?;
+            verify_certificate(parent.tbs_certificate.subject_pki.raw, child)?;
         }
 
         let last = parsed.last().expect("checked non-empty");
@@ -56,7 +56,7 @@ impl Verifier for Roots {
             .iter()
             .find(|anchor| anchor.subject == last.tbs_certificate.issuer.as_raw())
         {
-            verify_with_spki(&anchor.spki, last)?;
+            verify_certificate(&anchor.spki, last)?;
             true
         } else {
             // A server may send the root itself. It is trusted only if the
@@ -180,15 +180,4 @@ pub fn name_matches(pattern: &str, host: &str) -> bool {
         return !label.is_empty() && !label.contains('.');
     }
     !pattern.contains('*') && pattern == host
-}
-
-/// Checks a certificate's signature with a key, whether the key came from the
-/// next certificate in the path or from the trust store.
-fn verify_with_spki(spki: &[u8], cert: &X509Certificate) -> Result<(), Error> {
-    verify_signed(
-        spki,
-        cert.signature_algorithm.oid().as_bytes(),
-        cert.tbs_certificate.as_ref(),
-        cert.signature_value.data.as_ref(),
-    )
 }

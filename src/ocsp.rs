@@ -15,7 +15,7 @@ use sha1::{Digest, Sha1};
 use x509_parser::prelude::*;
 
 use crate::der::{one, Reader, Tlv};
-use crate::verify::{verify_signed, OID_SHA1};
+use crate::verify::{verify_certificate, verify_signed, OID_SHA1};
 
 /// What a staple means for the connection.
 pub enum Status {
@@ -186,33 +186,65 @@ fn identifies(
 }
 
 /// The key to check the response with, when the responder is a delegated
-/// certificate: issued by this issuer, marked for OCSP signing, and current.
+/// certificate: one this issuer signed to sign OCSP answers.
 fn responder(certs: Option<Tlv<'_>>, issuer: &X509Certificate, now: u64) -> Option<Vec<u8>> {
     let list = one(certs?.contents, 0x30)?;
     let mut reader = Reader::new(list.contents);
     while let Some(entry) = reader.expect(0x30) {
-        let (_, cert) = parse_x509_certificate(entry.encoded).ok()?;
-        if cert.tbs_certificate.issuer.as_raw() != issuer.tbs_certificate.subject.as_raw() {
+        let Ok((_, cert)) = parse_x509_certificate(entry.encoded) else {
             continue;
-        }
-        if !cert
-            .extended_key_usage()
-            .ok()
-            .flatten()
-            .map(|usage| usage.value.ocsp_signing)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let valid = cert.validity();
-        let from = valid.not_before.timestamp() * 1000;
-        let until = valid.not_after.timestamp() * 1000;
-        if (now as i128) < from as i128 || (now as i128) > until as i128 {
+        };
+        if !delegated(&cert, issuer, now) {
             continue;
         }
         return Some(cert.tbs_certificate.subject_pki.raw.to_vec());
     }
     None
+}
+
+/// Is this certificate a responder this issuer delegated to? A name is not a
+/// delegation: any CA's distinguished name is public, so it proves nothing about
+/// who holds the key. All of it has to hold — the issuer's name in the issuer
+/// field, the issuer's signature on the certificate, the OCSP-signing usage, an
+/// end entity rather than a CA, and a validity window around now.
+fn delegated(cert: &X509Certificate, issuer: &X509Certificate, now: u64) -> bool {
+    if cert.tbs_certificate.issuer.as_raw() != issuer.tbs_certificate.subject.as_raw() {
+        return false;
+    }
+    let signs_ocsp = cert
+        .extended_key_usage()
+        .ok()
+        .flatten()
+        .map(|usage| usage.value.ocsp_signing)
+        .unwrap_or(false);
+    if !signs_ocsp {
+        return false;
+    }
+    // RFC 6960 §4.2.2.2: the responder is an end entity the issuing CA
+    // authorises for this, never a CA in its own right.
+    let is_ca = match cert.basic_constraints() {
+        Ok(Some(constraints)) => constraints.value.ca,
+        Ok(None) => false,
+        Err(_) => return false,
+    };
+    if is_ca {
+        return false;
+    }
+    let may_sign = match cert.key_usage() {
+        Ok(Some(usage)) => usage.value.digital_signature(),
+        Ok(None) => true,
+        Err(_) => return false,
+    };
+    if !may_sign {
+        return false;
+    }
+    let valid = cert.validity();
+    let from = valid.not_before.timestamp() * 1000;
+    let until = valid.not_after.timestamp() * 1000;
+    if (now as i128) < from as i128 || (now as i128) > until as i128 {
+        return false;
+    }
+    verify_certificate(issuer.tbs_certificate.subject_pki.raw, cert).is_ok()
 }
 
 /// The algorithm identifier's OID, as its DER contents.

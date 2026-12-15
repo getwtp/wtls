@@ -6,7 +6,10 @@
 
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::SigningKey;
-use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{
+    CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256,
+};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -98,20 +101,96 @@ fn pki() -> Pki {
     }
 }
 
-/// A responder certificate the CA signed, optionally allowed to sign OCSP.
-fn responder_cert(pki: &Pki, signing: &SigningKey, allowed: bool) -> Vec<u8> {
+/// How the CA writes the responder certificate. Everything defaults to what the
+/// CA would issue, so a test overrides one field to see what that field alone
+/// changes.
+struct Delegation {
+    ocsp_signing: bool,
+    /// `Some` to mint the responder as a CA in its own right.
+    is_ca: Option<rcgen::BasicConstraints>,
+    /// Include a `keyUsage`, with exactly these purposes.
+    key_usage: Option<Vec<KeyUsagePurpose>>,
+    /// The last day it is valid; by default long past the test's clock.
+    not_after: Option<(i32, u8, u8)>,
+}
+
+impl Default for Delegation {
+    fn default() -> Self {
+        Self {
+            ocsp_signing: true,
+            is_ca: None,
+            key_usage: None,
+            not_after: None,
+        }
+    }
+}
+
+/// A responder certificate the CA signed.
+fn responder_cert(pki: &Pki, signing: &SigningKey, how: &Delegation) -> Vec<u8> {
     let responder_pair = pair(signing);
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "a test responder");
-    if allowed {
+    if how.ocsp_signing {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
     }
-    let cert = params
+    if let Some(constraints) = how.is_ca.clone() {
+        params.is_ca = IsCa::Ca(constraints);
+    }
+    if let Some(usages) = how.key_usage.clone() {
+        params.key_usages = usages;
+    }
+    if let Some((year, month, day)) = how.not_after {
+        params.not_after = rcgen::date_time_ymd(year, month, day);
+    }
+    params
         .signed_by(&responder_pair, &pki.ca_cert, &pki.ca_pair)
-        .unwrap();
-    cert.der().to_vec()
+        .unwrap()
+        .der()
+        .to_vec()
+}
+
+/// A responder certificate minted by a CA that is not this one, but carries its
+/// exact distinguished name: the names are byte-identical and the keys are not.
+/// Who issues the name is what a verifier has to decide for itself.
+fn impostor_responder_cert(pki: &Pki, signing: &SigningKey) -> Vec<u8> {
+    let (_, real) = parse_x509_certificate(&pki.ca).unwrap();
+    let impostor_pair = pair(&key(11));
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "a test CA");
+    let impostor_ca = params.self_signed(&impostor_pair).unwrap();
+    let (_, impostor) = parse_x509_certificate(impostor_ca.der()).unwrap();
+    assert_eq!(
+        impostor.tbs_certificate.subject.as_raw(),
+        real.tbs_certificate.subject.as_raw(),
+        "the impostor has to carry the real name for the test to mean anything"
+    );
+
+    responder_cert_signed_by(signing, &impostor_ca, &impostor_pair)
+}
+
+/// The responder certificate a CA holding `ca` would issue: correct in every
+/// respect except for who signed it.
+fn responder_cert_signed_by(
+    signing: &SigningKey,
+    ca: &rcgen::Certificate,
+    ca_pair: &KeyPair,
+) -> Vec<u8> {
+    let responder_pair = pair(signing);
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "a test responder");
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
+    params
+        .signed_by(&responder_pair, ca, ca_pair)
+        .unwrap()
+        .der()
+        .to_vec()
 }
 
 // ---- DER, written by hand ----
@@ -332,7 +411,7 @@ fn a_broken_signature_settles_nothing() {
 fn a_delegated_responder_allowed_to_sign_ocsp_is_believed() {
     let pki = pki();
     let signing = key(9);
-    let cert = responder_cert(&pki, &signing, true);
+    let cert = responder_cert(&pki, &signing, &Delegation::default());
     let options = Response {
         answer: Answer::Revoked,
         delegated: Some((cert, signing)),
@@ -342,10 +421,141 @@ fn a_delegated_responder_allowed_to_sign_ocsp_is_believed() {
 }
 
 #[test]
+fn a_delegated_responder_can_say_good_as_well_as_revoked() {
+    let pki = pki();
+    let signing = key(9);
+    let cert = responder_cert(&pki, &signing, &Delegation::default());
+    let options = Response {
+        answer: Answer::Good,
+        delegated: Some((cert, signing)),
+        ..Response::default()
+    };
+    assert!(matches!(check(&pki, &options), Status::Good));
+}
+
+/// The attack getwtp/wtls#1 names: a CA's distinguished name is public, so a
+/// responder carrying it and signed by a key that CA never held must not be
+/// mistaken for one the CA delegated to.
+#[test]
+fn a_responder_carrying_the_issuers_name_but_another_key_is_not_believed() {
+    let pki = pki();
+    let signing = key(9);
+    let cert = impostor_responder_cert(&pki, &signing);
+    let options = Response {
+        answer: Answer::Good,
+        delegated: Some((cert, signing)),
+        ..Response::default()
+    };
+    assert!(matches!(check(&pki, &options), Status::Unusable(_)));
+}
+
+/// The same hole, in the direction that observable through the whole chain: a
+/// forged responder could staple "revoked" about any certificate, so a name
+/// alone decided whether a connection lived or died.
+#[test]
+fn a_forged_responder_cannot_revoke_a_certificate_of_the_real_issuer() {
+    let pki = pki();
+    let roots = Roots::from_certs([pki.ca.clone()]).unwrap();
+    let chain = vec![pki.leaf.clone(), pki.ca.clone()];
+
+    let signing = key(9);
+    let forged = encode(
+        &pki,
+        &Response {
+            answer: Answer::Revoked,
+            delegated: Some((impostor_responder_cert(&pki, &signing), signing)),
+            ..Response::default()
+        },
+    );
+    roots
+        .verify(HOST, NOW as u64, &chain, Some(&forged))
+        .unwrap();
+
+    // The real CA's own answer is still acted on.
+    let truth = encode(
+        &pki,
+        &Response {
+            answer: Answer::Revoked,
+            ..Response::default()
+        },
+    );
+    assert!(roots
+        .verify(HOST, NOW as u64, &chain, Some(&truth))
+        .is_err());
+}
+
+#[test]
 fn a_delegated_responder_without_the_usage_is_not() {
     let pki = pki();
     let signing = key(10);
-    let cert = responder_cert(&pki, &signing, false);
+    let cert = responder_cert(
+        &pki,
+        &signing,
+        &Delegation {
+            ocsp_signing: false,
+            ..Delegation::default()
+        },
+    );
+    let options = Response {
+        answer: Answer::Revoked,
+        delegated: Some((cert, signing)),
+        ..Response::default()
+    };
+    assert!(matches!(check(&pki, &options), Status::Unusable(_)));
+}
+
+#[test]
+fn a_delegated_responder_that_is_itself_a_ca_is_not_believed() {
+    let pki = pki();
+    let signing = key(10);
+    let cert = responder_cert(
+        &pki,
+        &signing,
+        &Delegation {
+            is_ca: Some(rcgen::BasicConstraints::Unconstrained),
+            ..Delegation::default()
+        },
+    );
+    let options = Response {
+        answer: Answer::Revoked,
+        delegated: Some((cert, signing)),
+        ..Response::default()
+    };
+    assert!(matches!(check(&pki, &options), Status::Unusable(_)));
+}
+
+#[test]
+fn a_delegated_responder_not_allowed_to_sign_is_not_believed() {
+    let pki = pki();
+    let signing = key(10);
+    let cert = responder_cert(
+        &pki,
+        &signing,
+        &Delegation {
+            key_usage: Some(vec![KeyUsagePurpose::KeyCertSign]),
+            ..Delegation::default()
+        },
+    );
+    let options = Response {
+        answer: Answer::Revoked,
+        delegated: Some((cert, signing)),
+        ..Response::default()
+    };
+    assert!(matches!(check(&pki, &options), Status::Unusable(_)));
+}
+
+#[test]
+fn an_expired_delegated_responder_is_not_believed() {
+    let pki = pki();
+    let signing = key(10);
+    let cert = responder_cert(
+        &pki,
+        &signing,
+        &Delegation {
+            not_after: Some((2026, 12, 1)),
+            ..Delegation::default()
+        },
+    );
     let options = Response {
         answer: Answer::Revoked,
         delegated: Some((cert, signing)),
