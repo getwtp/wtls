@@ -123,6 +123,18 @@ where
         .map_err(|_| Error::new(42, "the signature did not verify"))
 }
 
+/// Checks a certificate's signature with a key, whether the key came from the
+/// next certificate in the path, from the trust store, or from the issuer that
+/// delegated OCSP signing to it.
+pub(crate) fn verify_certificate(spki: &[u8], cert: &X509Certificate) -> Result<(), Error> {
+    verify_signed(
+        spki,
+        cert.signature_algorithm.oid().as_bytes(),
+        cert.tbs_certificate.as_ref(),
+        cert.signature_value.data.as_ref(),
+    )
+}
+
 /// Verifies a CertificateVerify signature with the leaf's public key.
 pub fn verify_signature(
     leaf_der: &[u8],
