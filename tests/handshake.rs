@@ -170,6 +170,24 @@ fn application_data_travels_both_ways() {
 }
 
 #[test]
+fn a_close_notify_ends_the_connection_without_an_error() {
+    let (mut client, mut server) = pair();
+    drive(&mut client, &mut server);
+
+    // A server that is finished says so with a warning-level close_notify.
+    // Its level byte is 1 and its description is 0, and reading the level as
+    // the description turned every polite close into a failure.
+    server.send_close_notify();
+    let mut back = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut back).unwrap();
+    }
+    client.feed(&back).unwrap();
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(client.error(), None);
+}
+
+#[test]
 fn a_byte_at_a_time_still_completes() {
     let (mut client, mut server) = pair();
 

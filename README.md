@@ -89,9 +89,33 @@ client.write(b"GET / HTTP/1.1\r\n\r\n")?;
 `Source` supplies randomness and the clock: the OS in a test, JavaScript in the
 browser. Nothing here reads a clock, a socket, or an environment variable.
 
-## Not wired yet
+## The ABI, and the worker
 
-There is no `wts_*` ABI and no worker integration, so no page loads over TLS
-today. That is the next commit: the C ABI in the translator's shape, the worker
-channel that carries TLS over a WTP stream, and `https://example.com/` in the
-headless-browser test.
+`wtls` compiles to `wtls.wasm` and the service worker drives it through the same
+shape the translator uses: integers and pointers into linear memory, nothing
+else. The host allocates a buffer, takes ciphertext, feeds ciphertext, and reads
+plaintext; the module never touches a socket, a clock or a random source of its
+own.
+
+| Export | What it does |
+|---|---|
+| `wts_alloc(len)` / `wts_dealloc(ptr, len)` | a buffer in the module's memory |
+| `wts_new(host_ptr, host_len)` | a session, or `0` when the host is unusable |
+| `wts_state(handle)` | `0` handshaking, `1` established, `2` closed, `3` failed |
+| `wts_take(handle, out, cap)` | ciphertext to send; never truncates a record |
+| `wts_feed(handle, ptr, len)` | ciphertext from the peer |
+| `wts_write(handle, ptr, len)` | plaintext to send |
+| `wts_read(handle, out, cap)` | plaintext received |
+| `wts_close(handle)` | send a `close_notify` |
+| `wts_error(handle, out, cap)` | why it failed, as UTF-8 |
+| `wts_free(handle)` | forget the session |
+
+Two imports come back the other way, because randomness and time belong to the
+host: `env.wts_random(ptr, len)` fills the buffer (`0` on success) and
+`env.wts_now_millis()` is the clock the certificate dates are checked against.
+
+`browser/channel.js` is the other half: a `plainChannel` carries bytes straight
+over a WTP stream, and a `secureChannel` wraps the same stream in a `Tls`
+session. The worker speaks to a channel, so a page over `https://` and a page
+over `http://` take the same path through it, and `node browser/test.mjs` loads
+a real `https://example.com/` to prove it.

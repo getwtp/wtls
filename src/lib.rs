@@ -30,6 +30,7 @@
 
 #![deny(clippy::all)]
 
+pub mod abi;
 pub mod chain;
 pub mod keys;
 pub mod record;

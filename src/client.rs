@@ -104,6 +104,13 @@ impl Client {
         self.state
     }
 
+    /// The chain the server presented, as DER. Diagnostics for the host: a
+    /// browser path can say which certificate was refused rather than only
+    /// that one was.
+    pub fn peer_chain(&self) -> &[Vec<u8>] {
+        &self.chain
+    }
+
     pub fn error(&self) -> Option<&Error> {
         self.error.as_ref()
     }
@@ -167,15 +174,19 @@ impl Client {
             }
             APPLICATION => self.app.extend_from_slice(&body),
             ALERT => {
-                let code = body.first().copied().unwrap_or(0);
-                let error = Error::new(code, "the server sent an alert");
-                self.state = if code == 0 {
-                    State::Closed
+                // Two bytes: the level, then the description. Only the
+                // description says what happened, and close_notify is the
+                // server ending the connection, which is not a failure.
+                let description = body
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| Error::new(10, "an alert without a description"))?;
+                if description == 0 {
+                    self.state = State::Closed;
                 } else {
-                    State::Failed
-                };
-                self.error = Some(error.clone());
-                if code != 0 {
+                    let error = Error::new(description, "the server sent an alert");
+                    self.state = State::Failed;
+                    self.error = Some(error.clone());
                     return Err(error);
                 }
             }
