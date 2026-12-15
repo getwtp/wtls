@@ -136,15 +136,21 @@ impl Client {
         if self.state != State::Established {
             return Err(Error::new(80, "the handshake is not finished"));
         }
-        self.records.seal(APPLICATION, plaintext, &mut self.output);
-        Ok(())
+        match self.records.seal(APPLICATION, plaintext, &mut self.output) {
+            Ok(()) => Ok(()),
+            // Data that could not be sealed is data the peer will never read
+            // intact: the connection ends rather than carrying on as if it
+            // had been sent.
+            Err(error) => Err(self.abort(error)),
+        }
     }
 
     pub fn close(&mut self) {
         if self.state == State::Established {
-            let mut out = std::mem::take(&mut self.output);
-            self.records.seal(ALERT, &[0, 0], &mut out);
-            self.output = out;
+            if let Err(error) = self.records.seal(ALERT, &[0, 0], &mut self.output) {
+                self.abort(error);
+                return;
+            }
         }
         self.state = State::Closed;
     }
@@ -160,8 +166,8 @@ impl Client {
                 Ok(false) => return Ok(()),
                 // A bad record, a failed handshake message or an untrusted
                 // chain all leave the client in one state: failed, with the
-                // reason kept for whoever asks.
-                Err(error) => return Err(self.fail(error)),
+                // reason kept for whoever asks and sent to the peer.
+                Err(error) => return Err(self.abort(error)),
             }
         }
     }
@@ -275,6 +281,15 @@ impl Client {
         }
         peer.copy_from_slice(&hello.public_key);
         let shared = self.ephemeral.diffie_hellman(&PublicKey::from(peer));
+        // RFC 8446 §7.4.2: a key share that forces the shared secret to zero
+        // has contributed nothing, so every secret derived from it would be a
+        // constant. The eight low-order points do exactly this.
+        if !shared.was_contributory() {
+            return Err(Error::new(
+                47,
+                "the server's key share is a low-order point",
+            ));
+        }
         let transcript = self.transcript_hash();
         let (client, server) = self
             .schedule
@@ -299,16 +314,28 @@ impl Client {
         let verify_data = self.schedule.client_finished(&self.transcript_hash());
         let reply = handshake::message(FINISHED, &verify_data);
         self.transcript.update(&reply);
-        self.records.seal(HANDSHAKE, &reply, &mut self.output);
+        self.records.seal(HANDSHAKE, &reply, &mut self.output)?;
         self.records.install_write(client);
         self.records.install_read(server);
         self.state = State::Established;
         Ok(())
     }
 
-    fn fail(&mut self, error: Error) -> Error {
+    /// The one place the client gives up. The state becomes `Failed`, the
+    /// reason is kept for the host, and the peer is told with a fatal alert —
+    /// sealed if the handshake has keys, in the clear if it does not. A peer
+    /// that sent the alert first is not answered: it already knows.
+    ///
+    /// An alert that cannot itself be sealed is not a second failure; the
+    /// record layer leaves nothing behind for it, and the connection is over
+    /// either way.
+    fn abort(&mut self, error: Error) -> Error {
+        if self.state == State::Failed {
+            return error;
+        }
         self.state = State::Failed;
         self.error = Some(error.clone());
+        let _ = self.records.seal_alert(error.alert, &mut self.output);
         error
     }
 
