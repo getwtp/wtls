@@ -301,6 +301,32 @@ fn a_server_that_selects_h2_is_refused() {
     assert_eq!(client.state(), State::Failed);
 }
 
+/// RFC 8446 §4.2.3 pairs P-384 with SHA-384 for CertificateVerify, and this
+/// crate has had the P-384 verifier all along for chain signatures. A leaf
+/// whose own key is P-384 used to be refused as "a scheme we did not offer".
+#[test]
+fn a_leaf_with_a_p384_key_completes_a_handshake() {
+    use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P384_SHA384};
+
+    provider();
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let der = cert.der().to_vec();
+    let private = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    #[allow(deprecated)]
+    let mut config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(der.clone())], private)
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let mut client = client_trusting(&der);
+    let mut server = ServerConnection::new(Arc::new(config)).unwrap();
+    drive(&mut client, &mut server);
+    assert_eq!(client.state(), State::Established, "{:?}", client.error());
+}
+
 #[test]
 fn application_data_travels_both_ways() {
     let (mut client, mut server) = pair();

@@ -38,8 +38,9 @@ const SERVER_HELLO_EXTENSIONS: [u16; 2] = [EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE
 const EE_EXTENSIONS: [u16; 3] = [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_ALPN];
 
 /// What this client can verify. Order is preference.
-const SIGNATURE_ALGORITHMS: [u16; 3] = [
+const SIGNATURE_ALGORITHMS: [u16; 4] = [
     0x0804, // rsa_pss_rsae_sha256
+    0x0503, // ecdsa_secp384r1_sha384
     0x0403, // ecdsa_secp256r1_sha256
     0x0807, // ed25519
 ];
