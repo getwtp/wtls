@@ -6,6 +6,7 @@
 
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
+    SanType,
 };
 use wtls::chain::name_matches;
 use wtls::Roots;
@@ -48,14 +49,31 @@ fn unique(name: &str) -> String {
 
 /// A root, an intermediate under it, and a leaf for `names`.
 fn chain_for(names: &[&str]) -> Chain {
+    chain_with(
+        CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap(),
+    )
+}
+
+/// The same chain, with a leaf whose subject alternative name is an address.
+/// Addresses do not go through `CertificateParams::new`, which reads every
+/// string as a DNS name.
+fn chain_for_addresses(addresses: &[&str]) -> Chain {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    for address in addresses {
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress(address.parse().unwrap()));
+    }
+    chain_with(params)
+}
+
+fn chain_with(leaf_params: CertificateParams) -> Chain {
     let (root_params, root_key) = ca(&unique("wtls test root"), true);
     let root = root_params.self_signed(&root_key).unwrap();
 
     let (int_params, int_key) = ca(&unique("wtls test intermediate"), true);
     let intermediate = int_params.signed_by(&int_key, &root, &root_key).unwrap();
 
-    let leaf_params =
-        CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params
         .signed_by(&leaf_key, &intermediate, &int_key)
@@ -144,6 +162,85 @@ fn a_leaf_without_a_subject_alternative_name_is_refused() {
             None
         )
         .is_err());
+}
+
+/// The IP branch of the name check: a host that parses as an address is
+/// matched against the certificate's IP SANs as bytes, and never against its
+/// DNS names. Every case below is silent in both directions if the branch
+/// regresses — a site that should load is refused, or a loosened comparison
+/// accepts an address the certificate does not name.
+#[test]
+fn a_leaf_naming_an_address_is_accepted_for_that_address() {
+    let chain = chain_for_addresses(&["127.0.0.1"]);
+    chain
+        .roots
+        .verify(
+            "127.0.0.1",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .expect("the address the certificate names");
+}
+
+#[test]
+fn a_leaf_naming_an_address_is_refused_for_another_in_the_same_subnet() {
+    let chain = chain_for_addresses(&["127.0.0.1"]);
+    let error = chain
+        .roots
+        .verify(
+            "127.0.0.2",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
+}
+
+#[test]
+fn a_v6_host_does_not_match_a_v4_address_in_the_certificate() {
+    let chain = chain_for_addresses(&["127.0.0.1"]);
+    let error = chain
+        .roots
+        .verify(
+            "::1",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
+}
+
+#[test]
+fn a_v6_address_is_matched_by_its_own_sixteen_octets() {
+    let chain = chain_for_addresses(&["::1"]);
+    let presented = [chain.leaf.clone(), chain.intermediate.clone()];
+    chain
+        .roots
+        .verify("::1", now(), &presented, None)
+        .expect("the address the certificate names");
+    let error = chain
+        .roots
+        .verify("::2", now(), &presented, None)
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
+}
+
+#[test]
+fn a_leaf_naming_only_a_host_is_refused_when_the_host_is_an_address() {
+    let chain = chain_for(&[HOST]);
+    let error = chain
+        .roots
+        .verify(
+            "127.0.0.1",
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "certificate does not name this address");
 }
 
 #[test]
