@@ -53,17 +53,23 @@ fn provider() {
     });
 }
 
-/// A server with its own certificate, and that certificate's DER.
+/// A server with its own certificate, and that certificate's DER. Every server
+/// here negotiates `http/1.1`, which is the only protocol this client speaks.
 fn certified() -> (ServerConnection, Vec<u8>) {
+    certified_offering(&["http/1.1"])
+}
+
+fn certified_offering(alpn: &[&str]) -> (ServerConnection, Vec<u8>) {
     provider();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let der = cert.cert.der().to_vec();
     let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     #[allow(deprecated)]
-    let config = ServerConfig::builder()
+    let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(der.clone())], key)
         .unwrap();
+    config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
     (ServerConnection::new(Arc::new(config)).unwrap(), der)
 }
 
@@ -229,6 +235,70 @@ fn a_handshake_completes_against_a_real_server() {
     let (mut client, mut server) = pair();
     drive(&mut client, &mut server);
     assert_eq!(client.state(), State::Established, "{:?}", client.error());
+}
+
+#[test]
+fn the_protocol_the_server_selected_is_the_one_we_asked_for() {
+    let (mut client, mut server) = pair();
+    drive(&mut client, &mut server);
+    assert_eq!(client.state(), State::Established, "{:?}", client.error());
+    assert_eq!(client.alpn(), Some(b"http/1.1".as_slice()));
+}
+
+/// RFC 7301 §3.2 makes the selected protocol definitive, so a server that
+/// negotiates nothing has left the connection with no protocol at all. This
+/// client offered one and needs an answer to it.
+#[test]
+fn a_server_that_negotiates_no_protocol_is_refused() {
+    let (mut server, anchor) = certified_offering(&[]);
+    let mut client = client_trusting(&anchor);
+    let out = client.take_output();
+    let mut cursor = out.as_slice();
+    while server.read_tls(&mut cursor).unwrap() > 0 {}
+    server.process_new_packets().unwrap();
+    let mut back = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut back).unwrap();
+    }
+
+    assert!(client.feed(&back).is_err());
+    assert_eq!(client.alpn(), None);
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((120, "the server did not negotiate ALPN"))
+    );
+    assert_eq!(client.state(), State::Failed);
+}
+
+/// The hole the audit found: the server's answer was never looked at, so a
+/// server could pick `h2` and the client went on to write HTTP/1.1 into a
+/// stream the peer would parse as HTTP/2.
+#[test]
+fn a_server_that_selects_h2_is_refused() {
+    let (mut server, anchor) = certified_offering(&["h2", "http/1.1"]);
+    let mut config = Config::new(
+        "localhost",
+        Arc::new(Os),
+        Arc::new(Roots::from_certs([anchor]).unwrap()),
+    );
+    config.alpn = vec!["http/1.1".to_string(), "h2".to_string()];
+    let mut client = Client::new(config);
+
+    let out = client.take_output();
+    let mut cursor = out.as_slice();
+    while server.read_tls(&mut cursor).unwrap() > 0 {}
+    server.process_new_packets().unwrap();
+    let mut back = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut back).unwrap();
+    }
+
+    assert!(client.feed(&back).is_err());
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((120, "the server selected an ALPN protocol we do not speak"))
+    );
+    assert_eq!(client.state(), State::Failed);
 }
 
 #[test]

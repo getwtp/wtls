@@ -31,6 +31,12 @@ const EXT_STATUS_REQUEST: u16 = 5;
 /// `unsupported_extension`.
 const SERVER_HELLO_EXTENSIONS: [u16; 2] = [EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE];
 
+/// What EncryptedExtensions may carry out of what this client offers: the
+/// names it asked about, the groups it is willing to be told about, and the
+/// protocol negotiation whose answer it is waiting for. Everything else —
+/// a staple, a signature scheme, a key share — belongs in another message.
+const EE_EXTENSIONS: [u16; 3] = [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_ALPN];
+
 /// What this client can verify. Order is preference.
 const SIGNATURE_ALGORITHMS: [u16; 3] = [
     0x0804, // rsa_pss_rsae_sha256
@@ -287,6 +293,69 @@ fn extensions<'a>(block: &'a [u8], allowed: &[u16]) -> Result<Vec<(u16, &'a [u8]
         out.push((kind, data));
     }
     Ok(out)
+}
+
+/// Reads EncryptedExtensions, returning the protocol the server selected from
+/// ALPN when it selected one.
+pub fn parse_encrypted_extensions(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut r = Reader::new(body);
+    let block = r.block(2)?;
+    let mut selected = None;
+    for (kind, data) in extensions(block, &EE_EXTENSIONS)? {
+        if kind == EXT_ALPN {
+            selected = Some(alpn_protocol(data)?);
+        }
+    }
+    Ok(selected)
+}
+
+/// The one ProtocolName a server puts in ALPN. RFC 7301 §3.1 allows exactly
+/// one in the server's answer, so two is a protocol error rather than a list
+/// to pick from.
+fn alpn_protocol(data: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut r = Reader::new(data);
+    let mut list = Reader::new(r.block(2)?);
+    let name = list.block(1)?;
+    if name.is_empty() || list.remaining() > 0 {
+        return Err(Error::new(
+            47,
+            "the server's ALPN answer is not one protocol",
+        ));
+    }
+    Ok(name.to_vec())
+}
+
+/// The protocol this crate speaks. `Config.alpn` is what the client offers, but
+/// the caller writes HTTP/1.1 into the stream either way.
+pub const HTTP_1_1: &[u8] = b"http/1.1";
+
+/// RFC 7301 §3.2: the selected protocol is definitive for the connection. It
+/// has to be one this client offered, and it has to be the one this crate can
+/// speak — a server that answers `h2` hands the caller a stream it will write
+/// HTTP/1.1 into and the peer will parse as something else.
+pub fn check_alpn(offered: &[String], selected: Option<&[u8]>) -> Result<(), Error> {
+    if offered.is_empty() {
+        return Ok(());
+    }
+    let Some(selected) = selected else {
+        return Err(Error::new(120, "the server did not negotiate ALPN"));
+    };
+    if !offered
+        .iter()
+        .any(|protocol| protocol.as_bytes() == selected)
+    {
+        return Err(Error::new(
+            120,
+            "the server selected an ALPN protocol we did not offer",
+        ));
+    }
+    if selected != HTTP_1_1 {
+        return Err(Error::new(
+            120,
+            "the server selected an ALPN protocol we do not speak",
+        ));
+    }
+    Ok(())
 }
 
 pub struct CertificateEntry {

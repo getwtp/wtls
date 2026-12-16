@@ -57,6 +57,7 @@ pub struct Client {
     ephemeral: StaticSecret,
     session_id: [u8; 32],
     suite: Option<Suite>,
+    alpn: Option<Vec<u8>>,
     chain: Vec<Vec<u8>>,
     staple: Option<Vec<u8>>,
     messages: Vec<u8>,
@@ -88,6 +89,7 @@ impl Client {
             ephemeral,
             session_id,
             suite: None,
+            alpn: None,
             chain: Vec::new(),
             staple: None,
             messages: Vec::new(),
@@ -123,6 +125,13 @@ impl Client {
 
     pub fn error(&self) -> Option<&Error> {
         self.error.as_ref()
+    }
+
+    /// The protocol ALPN settled on, once the server has said which one it
+    /// selected. `None` until then, and for a client configured with no
+    /// protocols to offer.
+    pub fn alpn(&self) -> Option<&[u8]> {
+        self.alpn.as_deref()
     }
 
     pub fn take_output(&mut self) -> Vec<u8> {
@@ -237,6 +246,9 @@ impl Client {
         }
         match kind {
             handshake::ENCRYPTED_EXTENSIONS => {
+                let selected = handshake::parse_encrypted_extensions(body)?;
+                handshake::check_alpn(&self.config.alpn, selected.as_deref())?;
+                self.alpn = selected;
                 self.transcript.update(message);
                 Ok(())
             }
