@@ -15,7 +15,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use x509_parser::prelude::*;
 
-use wtls::ocsp::{status, Status};
+use wtls::ocsp::{status, Issuer, Status};
 use wtls::{Roots, Verifier};
 
 const HOST: &str = "localhost";
@@ -342,7 +342,8 @@ fn encode(pki: &Pki, options: &Response) -> Vec<u8> {
 fn check(pki: &Pki, options: &Response) -> Status {
     let (_, ca) = parse_x509_certificate(&pki.ca).unwrap();
     let (_, leaf) = parse_x509_certificate(&pki.leaf).unwrap();
-    status(&encode(pki, options), &leaf, &ca, NOW as u64)
+    let issuer = Issuer::certificate(&ca);
+    status(&encode(pki, options), &leaf, &issuer, NOW as u64)
 }
 
 // ---- the cases ----
@@ -569,6 +570,33 @@ fn a_revoked_staple_fails_the_chain() {
     let pki = pki();
     let roots = Roots::from_certs([pki.ca.clone()]).unwrap();
     let chain = vec![pki.leaf.clone(), pki.ca.clone()];
+
+    let revoked = encode(
+        &pki,
+        &Response {
+            answer: Answer::Revoked,
+            ..Response::default()
+        },
+    );
+    let error = roots
+        .verify(HOST, NOW as u64, &chain, Some(&revoked))
+        .unwrap_err();
+    assert_eq!(error.message, "the server's certificate is revoked");
+
+    let good = encode(&pki, &Response::default());
+    roots.verify(HOST, NOW as u64, &chain, Some(&good)).unwrap();
+}
+
+/// A path of one is the shape a chain has when the issuer is the trust anchor
+/// itself, and it is what `tests/chain.rs` pins. The staple there answers a
+/// question this client asked about this exact certificate, so an answer of
+/// "revoked" has to end the handshake rather than be dropped for want of a
+/// second certificate to read the CertID against.
+#[test]
+fn a_revoked_staple_fails_a_single_certificate_chain() {
+    let pki = pki();
+    let roots = Roots::from_certs([pki.ca.clone()]).unwrap();
+    let chain = vec![pki.leaf.clone()];
 
     let revoked = encode(
         &pki,

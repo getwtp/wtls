@@ -27,16 +27,52 @@ pub enum Status {
     Unusable(&'static str),
 }
 
+/// The issuer of the certificate a staple is about, however the verifier came
+/// to know it: the next certificate on the path, or a trust anchor that keeps
+/// only the name and the key of the root that signed the last one. A CertID
+/// hashes the name and the key, and the signature is checked with the key, so
+/// those three fields are all a response needs.
+pub struct Issuer<'a> {
+    subject: &'a [u8],
+    spki: &'a [u8],
+    key: &'a [u8],
+}
+
+impl<'a> Issuer<'a> {
+    pub fn certificate(cert: &'a X509Certificate<'_>) -> Self {
+        Self {
+            subject: cert.tbs_certificate.subject.as_raw(),
+            spki: cert.tbs_certificate.subject_pki.raw,
+            key: cert
+                .tbs_certificate
+                .subject_pki
+                .subject_public_key
+                .data
+                .as_ref(),
+        }
+    }
+
+    /// The same three fields, cut out of the DER a trust anchor is held as: the
+    /// encoded subject name, and the subjectPublicKeyInfo the key hash is taken
+    /// from. A key that is not one whole SPKI is not an issuer.
+    pub fn anchor(subject: &'a [u8], spki: &'a [u8]) -> Option<Self> {
+        let body = one(spki, 0x30)?;
+        let mut fields = Reader::new(body.contents);
+        fields.expect(0x30)?;
+        let bits = fields.expect(0x03)?;
+        let (unused, key) = bits.contents.split_first()?;
+        if *unused != 0 {
+            return None;
+        }
+        Some(Self { subject, spki, key })
+    }
+}
+
 /// id-pkix-ocsp-basic, the only response type worth reading.
 const OCSP_BASIC: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
 
 /// Reads one stapled response, and says what it means for `leaf`.
-pub fn status(
-    staple: &[u8],
-    leaf: &X509Certificate,
-    issuer: &X509Certificate,
-    now_millis: u64,
-) -> Status {
+pub fn status(staple: &[u8], leaf: &X509Certificate, issuer: &Issuer, now_millis: u64) -> Status {
     match read(staple, leaf, issuer, now_millis) {
         Ok(status) => status,
         Err(reason) => Status::Unusable(reason),
@@ -46,7 +82,7 @@ pub fn status(
 fn read(
     staple: &[u8],
     leaf: &X509Certificate,
-    issuer: &X509Certificate,
+    issuer: &Issuer,
     now: u64,
 ) -> Result<Status, &'static str> {
     let response = one(staple, 0x30).ok_or("the staple is not one DER sequence")?;
@@ -77,8 +113,7 @@ fn read(
 
     // The signature covers the encoded tbsResponseData, so it is checked before
     // any field of it is believed.
-    let key = responder(certs, issuer, now)
-        .unwrap_or_else(|| issuer.tbs_certificate.subject_pki.raw.to_vec());
+    let key = responder(certs, issuer, now).unwrap_or_else(|| issuer.spki.to_vec());
     verify_signed(&key, algorithm, data.encoded, signature)
         .map_err(|_| "the response signature did not verify")?;
 
@@ -107,7 +142,7 @@ fn read(
 fn single(
     responses: &[u8],
     leaf: &X509Certificate,
-    issuer: &X509Certificate,
+    issuer: &Issuer,
     now: u64,
 ) -> Result<Status, &'static str> {
     let mut reader = Reader::new(responses);
@@ -147,7 +182,7 @@ fn single(
 fn identifies(
     cert_id: Tlv<'_>,
     leaf: &X509Certificate,
-    issuer: &X509Certificate,
+    issuer: &Issuer,
 ) -> Result<bool, &'static str> {
     let mut fields = Reader::new(cert_id.contents);
     let algorithm = fields.expect(0x30).ok_or("a cert id has no algorithm")?;
@@ -170,24 +205,17 @@ fn identifies(
     if wanted != have {
         return Ok(false);
     }
-    let name = Sha1::digest(issuer.tbs_certificate.subject.as_raw());
+    let name = Sha1::digest(issuer.subject);
     if name_hash.contents != name.as_slice() {
         return Ok(false);
     }
-    let key = Sha1::digest(
-        issuer
-            .tbs_certificate
-            .subject_pki
-            .subject_public_key
-            .data
-            .as_ref(),
-    );
+    let key = Sha1::digest(issuer.key);
     Ok(key_hash.contents == key.as_slice())
 }
 
 /// The key to check the response with, when the responder is a delegated
 /// certificate: one this issuer signed to sign OCSP answers.
-fn responder(certs: Option<Tlv<'_>>, issuer: &X509Certificate, now: u64) -> Option<Vec<u8>> {
+fn responder(certs: Option<Tlv<'_>>, issuer: &Issuer, now: u64) -> Option<Vec<u8>> {
     let list = one(certs?.contents, 0x30)?;
     let mut reader = Reader::new(list.contents);
     while let Some(entry) = reader.expect(0x30) {
@@ -207,8 +235,8 @@ fn responder(certs: Option<Tlv<'_>>, issuer: &X509Certificate, now: u64) -> Opti
 /// who holds the key. All of it has to hold — the issuer's name in the issuer
 /// field, the issuer's signature on the certificate, the OCSP-signing usage, an
 /// end entity rather than a CA, and a validity window around now.
-fn delegated(cert: &X509Certificate, issuer: &X509Certificate, now: u64) -> bool {
-    if cert.tbs_certificate.issuer.as_raw() != issuer.tbs_certificate.subject.as_raw() {
+fn delegated(cert: &X509Certificate, issuer: &Issuer, now: u64) -> bool {
+    if cert.tbs_certificate.issuer.as_raw() != issuer.subject {
         return false;
     }
     let signs_ocsp = cert
@@ -244,7 +272,7 @@ fn delegated(cert: &X509Certificate, issuer: &X509Certificate, now: u64) -> bool
     if (now as i128) < from as i128 || (now as i128) > until as i128 {
         return false;
     }
-    verify_certificate(issuer.tbs_certificate.subject_pki.raw, cert).is_ok()
+    verify_certificate(issuer.spki, cert).is_ok()
 }
 
 /// The algorithm identifier's OID, as its DER contents.
