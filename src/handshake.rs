@@ -25,9 +25,22 @@ const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_KEY_SHARE: u16 = 51;
 const EXT_STATUS_REQUEST: u16 = 5;
 
+/// The server's half of a ServerHello: the version it picked and the share it
+/// is using. RFC 8446 §4.1.3 says everything else belongs in
+/// EncryptedExtensions, and §4.2 makes anything we did not ask for an
+/// `unsupported_extension`.
+const SERVER_HELLO_EXTENSIONS: [u16; 2] = [EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE];
+
+/// What EncryptedExtensions may carry out of what this client offers: the
+/// names it asked about, the groups it is willing to be told about, and the
+/// protocol negotiation whose answer it is waiting for. Everything else —
+/// a staple, a signature scheme, a key share — belongs in another message.
+const EE_EXTENSIONS: [u16; 3] = [EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_ALPN];
+
 /// What this client can verify. Order is preference.
-const SIGNATURE_ALGORITHMS: [u16; 3] = [
+const SIGNATURE_ALGORITHMS: [u16; 4] = [
     0x0804, // rsa_pss_rsae_sha256
+    0x0503, // ecdsa_secp384r1_sha384
     0x0403, // ecdsa_secp256r1_sha256
     0x0807, // ed25519
 ];
@@ -203,22 +216,33 @@ pub struct ServerHello {
     pub public_key: Vec<u8>,
 }
 
-pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, Error> {
+/// Reads a ServerHello, refusing the fields RFC 8446 §4.1.3 gives the client a
+/// job to check: `legacy_version` is 0x0303 in every TLS 1.3 hello, the session
+/// id we sent has to come back unchanged, and `legacy_compression_method` MUST
+/// be zero.
+pub fn parse_server_hello(body: &[u8], session_id: &[u8]) -> Result<ServerHello, Error> {
     let mut r = Reader::new(body);
-    let _legacy_version = r.u16()?;
+    let legacy_version = r.u16()?;
+    if legacy_version != 0x0303 {
+        return Err(Error::new(
+            70,
+            "server did not send 0x0303 as legacy_version",
+        ));
+    }
     r.skip(32)?;
-    r.block(1)?;
+    if r.block(1)? != session_id {
+        return Err(Error::new(47, "server did not echo our session id"));
+    }
     let suite_id = r.u16()?;
-    let _compression = r.u8()?;
+    if r.u8()? != 0 {
+        return Err(Error::new(47, "server selected a compression method"));
+    }
     let suite =
         Suite::from_id(suite_id).ok_or(Error::new(40, "server chose a suite we did not offer"))?;
 
     let mut version = 0u16;
     let mut public_key = Vec::new();
-    let mut extensions = Reader::new(r.block(2)?);
-    while extensions.remaining() > 0 {
-        let kind = extensions.u16()?;
-        let data = extensions.block(2)?;
+    for (kind, data) in extensions(r.block(2)?, &SERVER_HELLO_EXTENSIONS)? {
         match kind {
             EXT_SUPPORTED_VERSIONS => version = Reader::new(data).u16()?,
             EXT_KEY_SHARE => {
@@ -245,6 +269,94 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, Error> {
         return Err(Error::new(40, "server asked for another key share"));
     }
     Ok(ServerHello { suite, public_key })
+}
+
+/// Walks an extension block, refusing what RFC 8446 §4.2 forbids: a type that
+/// appears twice in one block, which a parser that kept the last value would
+/// silently accept, and a response to an extension this client never sent.
+fn extensions<'a>(block: &'a [u8], allowed: &[u16]) -> Result<Vec<(u16, &'a [u8])>, Error> {
+    let mut reader = Reader::new(block);
+    let mut seen: Vec<u16> = Vec::new();
+    let mut out = Vec::new();
+    while reader.remaining() > 0 {
+        let kind = reader.u16()?;
+        let data = reader.block(2)?;
+        if !allowed.contains(&kind) {
+            return Err(Error::new(
+                110,
+                "the server sent an extension we did not offer",
+            ));
+        }
+        if seen.contains(&kind) {
+            return Err(Error::new(47, "the server sent the same extension twice"));
+        }
+        seen.push(kind);
+        out.push((kind, data));
+    }
+    Ok(out)
+}
+
+/// Reads EncryptedExtensions, returning the protocol the server selected from
+/// ALPN when it selected one.
+pub fn parse_encrypted_extensions(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut r = Reader::new(body);
+    let block = r.block(2)?;
+    let mut selected = None;
+    for (kind, data) in extensions(block, &EE_EXTENSIONS)? {
+        if kind == EXT_ALPN {
+            selected = Some(alpn_protocol(data)?);
+        }
+    }
+    Ok(selected)
+}
+
+/// The one ProtocolName a server puts in ALPN. RFC 7301 §3.1 allows exactly
+/// one in the server's answer, so two is a protocol error rather than a list
+/// to pick from.
+fn alpn_protocol(data: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut r = Reader::new(data);
+    let mut list = Reader::new(r.block(2)?);
+    let name = list.block(1)?;
+    if name.is_empty() || list.remaining() > 0 {
+        return Err(Error::new(
+            47,
+            "the server's ALPN answer is not one protocol",
+        ));
+    }
+    Ok(name.to_vec())
+}
+
+/// The protocol this crate speaks. `Config.alpn` is what the client offers, but
+/// the caller writes HTTP/1.1 into the stream either way.
+pub const HTTP_1_1: &[u8] = b"http/1.1";
+
+/// RFC 7301 §3.2: the selected protocol is definitive for the connection. It
+/// has to be one this client offered, and it has to be the one this crate can
+/// speak — a server that answers `h2` hands the caller a stream it will write
+/// HTTP/1.1 into and the peer will parse as something else.
+pub fn check_alpn(offered: &[String], selected: Option<&[u8]>) -> Result<(), Error> {
+    if offered.is_empty() {
+        return Ok(());
+    }
+    let Some(selected) = selected else {
+        return Err(Error::new(120, "the server did not negotiate ALPN"));
+    };
+    if !offered
+        .iter()
+        .any(|protocol| protocol.as_bytes() == selected)
+    {
+        return Err(Error::new(
+            120,
+            "the server selected an ALPN protocol we did not offer",
+        ));
+    }
+    if selected != HTTP_1_1 {
+        return Err(Error::new(
+            120,
+            "the server selected an ALPN protocol we do not speak",
+        ));
+    }
+    Ok(())
 }
 
 pub struct CertificateEntry {

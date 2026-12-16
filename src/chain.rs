@@ -14,7 +14,7 @@ use std::str::FromStr;
 use x509_parser::prelude::*;
 
 use crate::ocsp;
-use crate::roots::Roots;
+use crate::roots::{Anchor, Roots};
 use crate::verify::{verify_certificate, Verifier};
 use crate::Error;
 
@@ -51,47 +51,69 @@ impl Verifier for Roots {
         }
 
         let last = parsed.last().expect("checked non-empty");
-        let trusted = if let Some(anchor) = self
+        let signing_anchor = self
             .anchors
             .iter()
-            .find(|anchor| anchor.subject == last.tbs_certificate.issuer.as_raw())
-        {
-            verify_certificate(&anchor.spki, last)?;
-            true
-        } else {
-            // A server may send the root itself. It is trusted only if the
-            // exact subject and key we have in the store are the ones in the
-            // path.
-            let presented_root = last.tbs_certificate.subject.as_raw();
-            self.anchors.iter().any(|anchor| {
-                anchor.subject == presented_root
-                    && anchor.spki == last.tbs_certificate.subject_pki.raw
-            })
+            .find(|anchor| anchor.subject == last.tbs_certificate.issuer.as_raw());
+        let anchor = match signing_anchor {
+            Some(anchor) => {
+                verify_certificate(&anchor.spki, last)?;
+                Some(anchor)
+            }
+            None => {
+                // A server may send the root itself. It is trusted only if the
+                // exact subject and key we have in the store are the ones in the
+                // path.
+                let presented_root = last.tbs_certificate.subject.as_raw();
+                self.anchors.iter().find(|anchor| {
+                    anchor.subject == presented_root
+                        && anchor.spki == last.tbs_certificate.subject_pki.raw
+                })
+            }
         };
-        if !trusted {
+        let Some(anchor) = anchor else {
             return Err(Error::new(42, "no trusted root for this chain"));
-        }
+        };
 
-        check_revocation(&parsed, staple, now_millis)
+        check_revocation(&parsed, anchor, staple, now_millis)
     }
 }
 
 /// A staple is only acted on when there is one. The issuer is the next
-/// certificate in the path, so a path of one has nothing to check it against.
-/// A revoked answer fails the handshake; anything else the response cannot
-/// settle is ignored, which is what a browser does with a staple it cannot use.
+/// certificate on the path, or, when the server sent only its leaf, the anchor
+/// that signed it — a one-certificate path is what a chain looks like when the
+/// issuer is a trust anchor. A revoked answer fails the handshake; anything else
+/// the response cannot settle is ignored, which is what a browser does with a
+/// staple it cannot use.
 fn check_revocation(
     chain: &[X509Certificate],
+    anchor: &Anchor,
     staple: Option<&[u8]>,
     now_millis: u64,
 ) -> Result<(), Error> {
     let Some(staple) = staple else {
         return Ok(());
     };
-    let (Some(leaf), Some(issuer)) = (chain.first(), chain.get(1)) else {
+    let Some(leaf) = chain.first() else {
         return Ok(());
     };
-    match ocsp::status(staple, leaf, issuer, now_millis) {
+    let issuer = match chain.get(1) {
+        Some(issuer) => ocsp::Issuer::certificate(issuer),
+        None => {
+            // The anchor is only the leaf's issuer when it is the signer, which
+            // the path check has already established; a path ending at a root it
+            // sent has the root as its own issuer instead, and that staple is
+            // about a certificate nobody asked after.
+            if anchor.subject != leaf.tbs_certificate.issuer.as_raw() {
+                return Ok(());
+            }
+            let Some(issuer) = ocsp::Issuer::anchor(&anchor.subject, &anchor.spki) else {
+                return Ok(());
+            };
+            issuer
+        }
+    };
+    match ocsp::status(staple, leaf, &issuer, now_millis) {
         ocsp::Status::Revoked => Err(Error::new(42, "the server's certificate is revoked")),
         _ => Ok(()),
     }

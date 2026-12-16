@@ -22,6 +22,7 @@ use crate::Error;
 /// advertises. Anything else is refused rather than guessed at.
 pub const RSA_PSS_SHA256: u16 = 0x0804;
 pub const ECDSA_P256_SHA256: u16 = 0x0403;
+pub const ECDSA_P384_SHA384: u16 = 0x0503;
 pub const ED25519: u16 = 0x0807;
 
 /// The signature algorithms this crate verifies, as the DER contents of their
@@ -148,6 +149,16 @@ pub fn verify_signature(
             let key = P256Key::from_public_key_der(spki.as_slice())
                 .map_err(|_| Error::new(42, "leaf key is not a P-256 key"))?;
             let sig = p256::ecdsa::Signature::from_der(signature)
+                .map_err(|_| Error::new(51, "malformed ECDSA signature"))?;
+            key.verify(message, &sig)
+                .map_err(|_| Error::new(51, "bad ECDSA CertificateVerify"))
+        }
+        // RFC 8446 §4.2.3 pairs the curve with the hash: a P-384 CertificateVerify
+        // is SHA-384, which is what the p384 crate's own verifier hashes with.
+        ECDSA_P384_SHA384 => {
+            let key = P384Key::from_public_key_der(spki.as_slice())
+                .map_err(|_| Error::new(42, "leaf key is not a P-384 key"))?;
+            let sig = p384::ecdsa::Signature::from_der(signature)
                 .map_err(|_| Error::new(51, "malformed ECDSA signature"))?;
             key.verify(message, &sig)
                 .map_err(|_| Error::new(51, "bad ECDSA CertificateVerify"))
