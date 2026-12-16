@@ -83,6 +83,31 @@ fn client_trusting(anchor: &[u8]) -> Client {
     Client::new(Config::new("localhost", Arc::new(Os), Arc::new(roots)))
 }
 
+/// A client whose randomness is zeros, so a test that writes its own
+/// ServerHello knows the session id it has to echo.
+struct Zeros;
+
+impl Source for Zeros {
+    fn fill(&self, buf: &mut [u8]) {
+        buf.fill(0);
+    }
+
+    fn now_millis(&self) -> u64 {
+        Os.now_millis()
+    }
+}
+
+const SESSION_ID: [u8; 32] = [0u8; 32];
+
+/// A client to hand a hand-written ServerHello, and the server it will never
+/// get far enough to talk to.
+fn zeroed() -> (Client, ServerConnection) {
+    let (server, anchor) = certified();
+    let roots = Roots::from_certs([anchor]).unwrap();
+    let client = Client::new(Config::new("localhost", Arc::new(Zeros), Arc::new(roots)));
+    (client, server)
+}
+
 fn pair() -> (Client, ServerConnection) {
     let (server, anchor) = certified();
     (client_trusting(&anchor), server)
@@ -91,23 +116,48 @@ fn pair() -> (Client, ServerConnection) {
 /// A ServerHello as a server could send it, in the clear, with whatever key
 /// share and version the test wants.
 fn server_hello(version: u16, key_share: &[u8]) -> Vec<u8> {
-    let mut extensions = Vec::new();
-    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02]);
-    extensions.extend_from_slice(&version.to_be_bytes());
-    extensions.extend_from_slice(&[0x00, 0x33]);
-    extensions.extend_from_slice(&((key_share.len() + 4) as u16).to_be_bytes());
-    extensions.extend_from_slice(&[0x00, 0x1d]);
-    extensions.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
-    extensions.extend_from_slice(key_share);
+    server_hello_with(
+        0x0303,
+        &SESSION_ID,
+        0,
+        &[
+            (43, version.to_be_bytes().to_vec()),
+            (51, key_share_message(key_share)),
+        ],
+    )
+}
+
+fn key_share_message(key_share: &[u8]) -> Vec<u8> {
+    let mut data = Vec::from([0x00, 0x1d]);
+    data.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
+    data.extend_from_slice(key_share);
+    data
+}
+
+/// A ServerHello built from the fields a server chooses: the legacy version,
+/// the session id it echoes, its compression method, and its extensions.
+fn server_hello_with(
+    legacy_version: u16,
+    session_id: &[u8],
+    compression: u8,
+    extensions: &[(u16, Vec<u8>)],
+) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (kind, data) in extensions {
+        block.extend_from_slice(&kind.to_be_bytes());
+        block.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        block.extend_from_slice(data);
+    }
 
     let mut body = Vec::new();
-    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&legacy_version.to_be_bytes());
     body.extend_from_slice(&[0x11; 32]);
-    body.push(0);
+    body.push(session_id.len() as u8);
+    body.extend_from_slice(session_id);
     body.extend_from_slice(&[0x13, 0x01]);
-    body.push(0);
-    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
-    body.extend_from_slice(&extensions);
+    body.push(compression);
+    body.extend_from_slice(&(block.len() as u16).to_be_bytes());
+    body.extend_from_slice(&block);
 
     let mut message = vec![2];
     message.extend_from_slice(&[
@@ -297,7 +347,7 @@ fn a_client_that_does_not_trust_the_server_stops_at_the_certificate() {
 
 #[test]
 fn a_key_share_that_forces_a_zero_secret_is_refused() {
-    let (mut client, _) = pair();
+    let (mut client, _) = zeroed();
     client.take_output();
 
     // The all-zero point is one of the eight low-order points: X25519 with it
@@ -319,7 +369,7 @@ fn a_key_share_that_forces_a_zero_secret_is_refused() {
 
 #[test]
 fn a_refused_server_hello_is_an_alert_the_peer_can_read() {
-    let (mut client, _) = pair();
+    let (mut client, _) = zeroed();
     client.take_output();
 
     // TLS 1.2 selected: this client offers one version, so the peer is told
@@ -331,6 +381,122 @@ fn a_refused_server_hello_is_an_alert_the_peer_can_read() {
         client.take_output(),
         [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46],
         "a fatal alert record with protocol_version in it"
+    );
+}
+
+/// RFC 8446 §4.1.3: "A client which receives a legacy_session_id_echo field
+/// that does not match what it sent in the ClientHello MUST abort the
+/// handshake with an 'illegal_parameter' alert."
+#[test]
+fn a_server_hello_that_does_not_echo_our_session_id_is_refused() {
+    let (mut client, _) = zeroed();
+    client.take_output();
+
+    let hello = server_hello_with(
+        0x0303,
+        &[0x22; 32],
+        0,
+        &[(43, vec![0x03, 0x04]), (51, key_share_message(&[7u8; 32]))],
+    );
+    assert!(client.feed(&cleartext(&hello)).is_err());
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((47, "server did not echo our session id"))
+    );
+    assert_eq!(client.state(), State::Failed);
+}
+
+/// RFC 8446 §4.2: "There MUST NOT be more than one extension of the same type
+/// in a given extension block." A parser that keeps the last value it saw
+/// reads two different key shares as one.
+#[test]
+fn a_server_hello_with_two_key_shares_is_refused() {
+    let (mut client, _) = zeroed();
+    client.take_output();
+
+    let hello = server_hello_with(
+        0x0303,
+        &SESSION_ID,
+        0,
+        &[
+            (43, vec![0x03, 0x04]),
+            (51, key_share_message(&[7u8; 32])),
+            (51, key_share_message(&[9u8; 32])),
+        ],
+    );
+    assert!(client.feed(&cleartext(&hello)).is_err());
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((47, "the server sent the same extension twice"))
+    );
+}
+
+/// RFC 8446 §4.1.3: `legacy_compression_method` is "a single byte which MUST
+/// have the value 0". Nothing is compressed in TLS 1.3, so a hello that names
+/// a method is a hello from something that is not a TLS 1.3 server.
+#[test]
+fn a_server_hello_with_a_compression_method_is_refused() {
+    let (mut client, _) = zeroed();
+    client.take_output();
+
+    let hello = server_hello_with(
+        0x0303,
+        &SESSION_ID,
+        1,
+        &[(43, vec![0x03, 0x04]), (51, key_share_message(&[7u8; 32]))],
+    );
+    assert!(client.feed(&cleartext(&hello)).is_err());
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((47, "server selected a compression method"))
+    );
+}
+
+/// RFC 8446 §4.1.3: `legacy_version` "MUST be set to 0x0303", which is what
+/// tells a middlebox this is TLS 1.2 while `supported_versions` carries the
+/// real answer.
+#[test]
+fn a_server_hello_that_is_not_tls_1_2_underneath_is_refused() {
+    let (mut client, _) = zeroed();
+    client.take_output();
+
+    let hello = server_hello_with(
+        0x0301,
+        &SESSION_ID,
+        0,
+        &[(43, vec![0x03, 0x04]), (51, key_share_message(&[7u8; 32]))],
+    );
+    assert!(client.feed(&cleartext(&hello)).is_err());
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((70, "server did not send 0x0303 as legacy_version"))
+    );
+}
+
+/// RFC 8446 §4.2: "Implementations MUST NOT send extension responses if the
+/// remote endpoint did not send the corresponding extension requests... Upon
+/// receiving such an extension, an endpoint MUST abort the handshake with an
+/// 'unsupported_extension' alert." This client offers no PSK, so a
+/// pre_shared_key in the ServerHello is a selection of a mode it never had.
+#[test]
+fn a_server_hello_with_an_extension_we_did_not_offer_is_refused() {
+    let (mut client, _) = zeroed();
+    client.take_output();
+
+    let hello = server_hello_with(
+        0x0303,
+        &SESSION_ID,
+        0,
+        &[
+            (43, vec![0x03, 0x04]),
+            (51, key_share_message(&[7u8; 32])),
+            (41, vec![0x00, 0x02, 0x00, 0x00]),
+        ],
+    );
+    assert!(client.feed(&cleartext(&hello)).is_err());
+    assert_eq!(
+        client.error().map(|e| (e.alert, e.message)),
+        Some((110, "the server sent an extension we did not offer"))
     );
 }
 

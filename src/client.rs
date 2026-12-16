@@ -55,6 +55,7 @@ pub struct Client {
     schedule: Schedule,
     transcript: Sha256,
     ephemeral: StaticSecret,
+    session_id: [u8; 32],
     suite: Option<Suite>,
     chain: Vec<Vec<u8>>,
     staple: Option<Vec<u8>>,
@@ -85,6 +86,7 @@ impl Client {
             schedule: Schedule::new(),
             transcript: Sha256::new(),
             ephemeral,
+            session_id,
             suite: None,
             chain: Vec::new(),
             staple: None,
@@ -273,7 +275,7 @@ impl Client {
     }
 
     fn on_server_hello(&mut self, message: &[u8], body: &[u8]) -> Result<(), Error> {
-        let hello = handshake::parse_server_hello(body)?;
+        let hello = handshake::parse_server_hello(body, &self.session_id)?;
         self.transcript.update(message);
         let mut peer = [0u8; 32];
         if hello.public_key.len() != 32 {
