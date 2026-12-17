@@ -15,11 +15,16 @@ pub type Hash = [u8; HASH_LEN];
 
 /// A direction's key and IV for one phase. The IV is the AEAD nonce base; the
 /// record sequence number is XORed into its last bytes.
+///
+/// The traffic secret they were expanded from travels with them: a `KeyUpdate`
+/// derives the next generation from that secret, and a key and an IV cannot be
+/// turned back into one (RFC 8446 §7.2).
 #[derive(Clone)]
 pub struct TrafficKeys {
     pub key: Vec<u8>,
     pub iv: [u8; 12],
     pub suite: Suite,
+    secret: Hash,
 }
 
 impl TrafficKeys {
@@ -30,6 +35,15 @@ impl TrafficKeys {
         tail.copy_from_slice(&nonce[4..]);
         nonce[4..].copy_from_slice(&(u64::from_be_bytes(tail) ^ seq).to_be_bytes());
         nonce
+    }
+
+    /// The next generation: `application_traffic_secret_N+1` and the keys it
+    /// opens. A `KeyUpdate` is a legal message at any point after the handshake
+    /// and rotating keys is what a long-lived connection does.
+    pub fn next(&self) -> TrafficKeys {
+        let mut secret = Hash::default();
+        expand_label(&self.secret, "traffic upd", &[], &mut secret);
+        derive_keys(&secret, self.suite)
     }
 }
 
@@ -72,7 +86,16 @@ pub fn derive_keys(secret: &[u8], suite: Suite) -> TrafficKeys {
     let mut key = vec![0u8; suite.key_len()];
     expand_label(secret, "key", &[], &mut key);
     expand_label(secret, "iv", &[], &mut iv);
-    TrafficKeys { key, iv, suite }
+    // A traffic secret is one hash long; a shorter one is not a secret, and
+    // keeping a partial one would derive a generation the peer does not have.
+    let mut kept = Hash::default();
+    kept.copy_from_slice(secret);
+    TrafficKeys {
+        key,
+        iv,
+        suite,
+        secret: kept,
+    }
 }
 
 /// Finished: HMAC over the transcript with the phase's finished key.

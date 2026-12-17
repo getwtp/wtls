@@ -14,6 +14,8 @@ pub const ENCRYPTED_EXTENSIONS: u8 = 8;
 pub const CERTIFICATE: u8 = 11;
 pub const CERTIFICATE_VERIFY: u8 = 15;
 pub const FINISHED: u8 = 20;
+/// A key rotation, legal at any point after the handshake (RFC 8446 §4.6.3).
+pub const KEY_UPDATE: u8 = 24;
 
 const X25519: u16 = 0x001d;
 

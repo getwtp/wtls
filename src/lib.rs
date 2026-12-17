@@ -47,7 +47,7 @@ mod client;
 mod der;
 mod handshake;
 
-pub use client::{Client, Config, Source, State};
+pub use client::{Client, Config, Source, State, APP_QUEUE_CAP};
 pub use roots::Roots;
 pub use suite::Suite;
 pub use verify::Verifier;

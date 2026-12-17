@@ -22,7 +22,7 @@ fn a_record_round_trips_through_the_cipher() {
     assert_ne!(&out[5..], b"hello", "the body is not plaintext on the wire");
 
     let mut read = Records::new();
-    read.install_read(traffic(7));
+    read.install_handshake_read(traffic(7));
     let (kind, plain, used) = read.open(&out).unwrap().unwrap();
     assert_eq!(kind, APPLICATION);
     assert_eq!(plain, b"hello");
@@ -39,7 +39,7 @@ fn a_tampered_record_fails_authentication() {
     out[last] ^= 0x01;
 
     let mut read = Records::new();
-    read.install_read(traffic(7));
+    read.install_handshake_read(traffic(7));
     assert!(read.open(&out).is_err());
 }
 
@@ -51,7 +51,7 @@ fn a_record_under_the_wrong_key_fails_authentication() {
     write.seal(APPLICATION, b"hi", &mut out).unwrap();
 
     let mut read = Records::new();
-    read.install_read(traffic(8));
+    read.install_handshake_read(traffic(8));
     assert!(read.open(&out).is_err());
 }
 
@@ -82,7 +82,7 @@ fn a_partial_record_waits_for_the_rest() {
 #[test]
 fn a_plaintext_record_after_the_handshake_is_refused() {
     let mut read = Records::new();
-    read.install_read(traffic(7));
+    read.install_handshake_read(traffic(7));
     let mut out = Vec::new();
     read.seal_plain(HANDSHAKE, b"cleartext", &mut out);
     let error = read.open(&out).unwrap_err();
@@ -100,14 +100,20 @@ fn the_nonce_end_carries_the_sequence_number() {
     assert_ne!(keys.nonce(1), keys.nonce(2));
 }
 
+/// A key set labelled AES-GCM that carries a ChaCha Poly1305 key: the lengths
+/// disagree, which is the failure the record layer has to refuse rather than
+/// seal with. Built through the public derivation so nothing here can construct
+/// keys the crate itself would not.
+fn mismatched() -> keys::TrafficKeys {
+    let mut wrong = keys::derive_keys(&[9u8; 32], Suite::Chacha20Poly1305Sha256);
+    wrong.suite = Suite::Aes128GcmSha256;
+    wrong
+}
+
 #[test]
 fn a_seal_that_fails_writes_no_record() {
     let mut records = Records::new();
-    records.install_write(keys::TrafficKeys {
-        key: vec![7u8; 15],
-        iv: [0u8; 12],
-        suite: Suite::Aes128GcmSha256,
-    });
+    records.install_write(mismatched());
     let mut out = Vec::new();
     let error = records.seal(APPLICATION, b"hello", &mut out).unwrap_err();
     assert_eq!(
@@ -120,11 +126,7 @@ fn a_seal_that_fails_writes_no_record() {
 #[test]
 fn a_failed_seal_does_not_consume_a_sequence_number() {
     let mut broken = Records::new();
-    broken.install_write(keys::TrafficKeys {
-        key: vec![7u8; 15],
-        iv: traffic(7).iv,
-        suite: Suite::Aes128GcmSha256,
-    });
+    broken.install_write(mismatched());
     let mut out = Vec::new();
     assert!(broken.seal(APPLICATION, b"one", &mut out).is_err());
     broken.install_write(traffic(7));
@@ -158,7 +160,7 @@ fn an_alert_before_the_keys_is_clear_and_after_them_is_not() {
     assert_eq!(sealed[0], APPLICATION, "an alert with keys is protected");
 
     let mut read = Records::new();
-    read.install_read(traffic(7));
+    read.install_handshake_read(traffic(7));
     let (kind, plain, _) = read.open(&sealed).unwrap().unwrap();
     assert_eq!(kind, ALERT);
     assert_eq!(plain, [2, 40]);
