@@ -49,6 +49,21 @@ pub enum State {
     Failed,
 }
 
+/// The server's half of a TLS 1.3 handshake, in the order RFC 8446 §4.4 puts
+/// it. Each phase names the one message the server may send next; a second
+/// ServerHello, a Certificate before EncryptedExtensions, or a Finished while
+/// the peer has proved nothing is not a state the client can be in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    AwaitingServerHello,
+    AwaitingEncryptedExtensions,
+    AwaitingCertificate,
+    /// The certificate arrived and the verifier accepted it.
+    AwaitingCertificateVerify,
+    AwaitingFinished,
+    Complete,
+}
+
 pub struct Client {
     config: Config,
     records: Records,
@@ -57,6 +72,7 @@ pub struct Client {
     ephemeral: StaticSecret,
     session_id: [u8; 32],
     suite: Option<Suite>,
+    phase: Phase,
     alpn: Option<Vec<u8>>,
     chain: Vec<Vec<u8>>,
     staple: Option<Vec<u8>>,
@@ -89,6 +105,7 @@ impl Client {
             ephemeral,
             session_id,
             suite: None,
+            phase: Phase::AwaitingServerHello,
             alpn: None,
             chain: Vec::new(),
             staple: None,
@@ -170,6 +187,15 @@ impl Client {
     /// it cannot process, which is how a partially arrived record is handled:
     /// the caller feeds the rest later.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        // A failed handshake is final. Feeding the rest of it anyway used to
+        // let a later, well-ordered run of messages move a Failed client to
+        // Established, which is not a state a connection that never
+        // authenticated the peer may reach.
+        if self.state == State::Failed {
+            if let Some(error) = self.error.clone() {
+                return Err(error);
+            }
+        }
         self.input.extend_from_slice(bytes);
         loop {
             match self.record() {
@@ -241,52 +267,21 @@ impl Client {
         if kind == CLIENT_HELLO {
             return Err(Error::new(10, "server echoed a ClientHello"));
         }
-        if kind == SERVER_HELLO {
-            return self.on_server_hello(message, body);
-        }
         match kind {
-            handshake::ENCRYPTED_EXTENSIONS => {
-                let selected = handshake::parse_encrypted_extensions(body)?;
-                handshake::check_alpn(&self.config.alpn, selected.as_deref())?;
-                self.alpn = selected;
-                self.transcript.update(message);
-                Ok(())
-            }
-            handshake::CERTIFICATE => {
-                let chain = handshake::parse_certificate(body)?;
-                self.staple = chain.first().and_then(|entry| entry.staple.clone());
-                self.chain = chain.into_iter().map(|entry| entry.der).collect();
-                self.transcript.update(message);
-                self.config.verifier.verify(
-                    &self.config.host,
-                    self.config.source.now_millis(),
-                    &self.chain,
-                    self.staple.as_deref(),
-                )
-            }
-            handshake::CERTIFICATE_VERIFY => {
-                let signed = handshake::parse_certificate_verify(body)?;
-                let transcript = self.transcript_hash();
-                let leaf = self
-                    .chain
-                    .first()
-                    .ok_or(Error::new(42, "CertificateVerify before a certificate"))?;
-                verify::verify_signature(
-                    leaf,
-                    signed.algorithm,
-                    &handshake::signed_content(&transcript),
-                    &signed.signature,
-                )?;
-                self.transcript.update(message);
-                Ok(())
-            }
+            SERVER_HELLO => self.on_server_hello(message, body),
+            handshake::ENCRYPTED_EXTENSIONS => self.on_encrypted_extensions(message, body),
+            handshake::CERTIFICATE => self.on_certificate(message, body),
+            handshake::CERTIFICATE_VERIFY => self.on_certificate_verify(message, body),
             FINISHED => self.on_finished(message, body),
-            handshake::NEW_SESSION_TICKET => Ok(()),
+            handshake::NEW_SESSION_TICKET => self.on_new_session_ticket(),
             _ => Err(Error::new(10, "unexpected handshake message")),
         }
     }
 
     fn on_server_hello(&mut self, message: &[u8], body: &[u8]) -> Result<(), Error> {
+        if self.phase != Phase::AwaitingServerHello {
+            return Err(Error::new(10, "ServerHello out of order"));
+        }
         let hello = handshake::parse_server_hello(body, &self.session_id)?;
         self.transcript.update(message);
         let mut peer = [0u8; 32];
@@ -311,10 +306,104 @@ impl Client {
         self.records.install_write(client);
         self.records.install_read(server);
         self.suite = Some(hello.suite);
+        self.phase = Phase::AwaitingEncryptedExtensions;
         Ok(())
     }
 
+    fn on_encrypted_extensions(&mut self, message: &[u8], body: &[u8]) -> Result<(), Error> {
+        if self.phase != Phase::AwaitingEncryptedExtensions {
+            return Err(Error::new(10, "EncryptedExtensions out of order"));
+        }
+        let selected = handshake::parse_encrypted_extensions(body)?;
+        handshake::check_alpn(&self.config.alpn, selected.as_deref())?;
+        self.alpn = selected;
+        self.transcript.update(message);
+        self.phase = Phase::AwaitingCertificate;
+        Ok(())
+    }
+
+    /// The certificate has to be the message after EncryptedExtensions, and the
+    /// verifier has to accept it before the handshake may move on: the phase
+    /// this method leaves behind is the record that it did.
+    fn on_certificate(&mut self, message: &[u8], body: &[u8]) -> Result<(), Error> {
+        if self.phase != Phase::AwaitingCertificate {
+            return Err(Error::new(10, "Certificate out of order"));
+        }
+        let chain = handshake::parse_certificate(body)?;
+        if chain.is_empty() {
+            return Err(Error::new(116, "the server sent no certificate"));
+        }
+        self.staple = chain.first().and_then(|entry| entry.staple.clone());
+        self.chain = chain.into_iter().map(|entry| entry.der).collect();
+        self.transcript.update(message);
+        self.config.verifier.verify(
+            &self.config.host,
+            self.config.source.now_millis(),
+            &self.chain,
+            self.staple.as_deref(),
+        )?;
+        self.phase = Phase::AwaitingCertificateVerify;
+        Ok(())
+    }
+
+    /// CertificateVerify proves the peer holds the leaf's private key. It is
+    /// legal only once a certificate has been verified, and only once.
+    fn on_certificate_verify(&mut self, message: &[u8], body: &[u8]) -> Result<(), Error> {
+        match self.phase {
+            Phase::AwaitingServerHello
+            | Phase::AwaitingEncryptedExtensions
+            | Phase::AwaitingCertificate => {
+                return Err(Error::new(47, "CertificateVerify before a certificate"));
+            }
+            Phase::AwaitingCertificateVerify => {}
+            Phase::AwaitingFinished | Phase::Complete => {
+                return Err(Error::new(10, "CertificateVerify out of order"));
+            }
+        }
+        let signed = handshake::parse_certificate_verify(body)?;
+        let transcript = self.transcript_hash();
+        let leaf = self
+            .chain
+            .first()
+            .ok_or(Error::new(47, "CertificateVerify before a certificate"))?;
+        verify::verify_signature(
+            leaf,
+            signed.algorithm,
+            &handshake::signed_content(&transcript),
+            &signed.signature,
+        )?;
+        self.transcript.update(message);
+        self.phase = Phase::AwaitingFinished;
+        Ok(())
+    }
+
+    /// NewSessionTicket is post-handshake: it is legal once Established and
+    /// never before the server's Finished.
+    fn on_new_session_ticket(&mut self) -> Result<(), Error> {
+        if self.phase != Phase::Complete {
+            return Err(Error::new(10, "NewSessionTicket out of order"));
+        }
+        Ok(())
+    }
+
+    /// The server's Finished is the end of authentication, so this is where the
+    /// client refuses a handshake that never authenticated the peer: no
+    /// certificate, a certificate the verifier refused, or no proof that the
+    /// peer holds the leaf key each abort with their own error.
     fn on_finished(&mut self, message: &[u8], body: &[u8]) -> Result<(), Error> {
+        match self.phase {
+            Phase::AwaitingServerHello => {
+                return Err(Error::new(10, "Finished before ServerHello"));
+            }
+            Phase::AwaitingEncryptedExtensions | Phase::AwaitingCertificate => {
+                return Err(Error::new(116, "the server sent no certificate"));
+            }
+            Phase::AwaitingCertificateVerify => {
+                return Err(Error::new(40, "the server sent no CertificateVerify"));
+            }
+            Phase::AwaitingFinished => {}
+            Phase::Complete => return Err(Error::new(10, "the server sent a second Finished")),
+        }
         let expected = self.schedule.server_finished(&self.transcript_hash());
         if body != expected.as_slice() {
             return Err(Error::new(51, "the server's Finished did not verify"));
@@ -331,6 +420,7 @@ impl Client {
         self.records.seal(HANDSHAKE, &reply, &mut self.output)?;
         self.records.install_write(client);
         self.records.install_read(server);
+        self.phase = Phase::Complete;
         self.state = State::Established;
         Ok(())
     }

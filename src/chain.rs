@@ -41,12 +41,15 @@ impl Verifier for Roots {
         }
         check_host(&parsed[0], host)?;
 
-        for link in parsed.windows(2) {
+        for (depth, link) in parsed.windows(2).enumerate() {
             let (child, parent) = (&link[0], &link[1]);
             if child.tbs_certificate.issuer.as_raw() != parent.tbs_certificate.subject.as_raw() {
                 return Err(Error::new(42, "the chain does not chain"));
             }
-            check_issuer(parent)?;
+            // RFC 5280 §6.1.4(i) bounds how many intermediate CA certificates
+            // may follow an issuer: the issuer at index `depth + 1` has exactly
+            // the certificates at 1..=depth below it.
+            check_issuer(parent, intermediates_below(&parsed, depth + 1))?;
             verify_certificate(parent.tbs_certificate.subject_pki.raw, child)?;
         }
 
@@ -133,15 +136,34 @@ fn check_validity(cert: &X509Certificate, now_millis: u64) -> Result<(), Error> 
     Ok(())
 }
 
-/// The issuer has to be allowed to issue: `basicConstraints` says CA, and a
+/// How many non-self-issued intermediate certificates sit between the leaf and
+/// the certificate at `index`. A self-issued certificate (subject and issuer the
+/// same) does not extend the path, which is the exception RFC 5280 §6.1.4(i)
+/// carves out.
+fn intermediates_below(chain: &[X509Certificate], index: usize) -> usize {
+    chain[1..index]
+        .iter()
+        .filter(|cert| {
+            cert.tbs_certificate.subject.as_raw() != cert.tbs_certificate.issuer.as_raw()
+        })
+        .count()
+}
+
+/// The issuer has to be allowed to issue: `basicConstraints` says CA, its
+/// `pathLenConstraint` has to cover the intermediates below it, and a
 /// `keyUsage` that is present has to allow certificate signing.
-fn check_issuer(cert: &X509Certificate) -> Result<(), Error> {
+fn check_issuer(cert: &X509Certificate, intermediates: usize) -> Result<(), Error> {
     let constraints = cert
         .basic_constraints()
         .map_err(|_| Error::new(42, "bad basic constraints"))?
         .ok_or(Error::new(42, "issuer does not say it is a CA"))?;
     if !constraints.value.ca {
         return Err(Error::new(42, "issuer is not a CA"));
+    }
+    if let Some(limit) = constraints.value.path_len_constraint {
+        if intermediates > limit as usize {
+            return Err(Error::new(42, "the path is longer than the issuer allows"));
+        }
     }
     if let Some(usage) = cert
         .key_usage()
