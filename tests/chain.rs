@@ -399,3 +399,111 @@ fn an_empty_chain_is_refused() {
     let error = chain.roots.verify(HOST, now(), &[], None).unwrap_err();
     assert_eq!(error.message, "server sent no certificate");
 }
+
+/// A CA issued with pathLenConstraint = 0 may sign leaves only: the sub-CA it
+/// signs here makes the path one intermediate longer than the CA allowed.
+/// Before the constraint was read at all, this chain verified.
+#[test]
+fn a_path_len_0_intermediate_may_not_sign_another_ca() {
+    let chain = chain_with_path_len(Some(0), true);
+    let error = chain
+        .roots
+        .verify(
+            HOST,
+            now(),
+            &[
+                chain.leaf.clone(),
+                chain.sub.clone(),
+                chain.intermediate.clone(),
+            ],
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "the path is longer than the issuer allows");
+}
+
+/// The same shape at the limit: pathLenConstraint = 1 allows exactly one
+/// intermediate below it, so this path is accepted. It is the companion run
+/// that keeps the refusal above from being a check that refuses everything.
+#[test]
+fn a_path_len_1_intermediate_may_sign_one_ca() {
+    let chain = chain_with_path_len(Some(1), true);
+    chain
+        .roots
+        .verify(
+            HOST,
+            now(),
+            &[
+                chain.leaf.clone(),
+                chain.sub.clone(),
+                chain.intermediate.clone(),
+            ],
+            None,
+        )
+        .expect("one intermediate under a pathLen 1 CA");
+}
+
+/// A pathLenConstraint = 0 CA signs the leaf directly, which is what the
+/// constraint is for: no intermediate below it, so nothing to refuse.
+#[test]
+fn a_path_len_0_intermediate_may_sign_a_leaf() {
+    let chain = chain_with_path_len(Some(0), false);
+    let roots = Roots::from_certs([chain.root.clone()]).unwrap();
+    roots
+        .verify(
+            HOST,
+            now(),
+            &[chain.leaf.clone(), chain.intermediate.clone()],
+            None,
+        )
+        .expect("a leaf directly under a pathLen 0 CA");
+}
+
+struct Limited {
+    roots: Roots,
+    leaf: Vec<u8>,
+    sub: Vec<u8>,
+    intermediate: Vec<u8>,
+    root: Vec<u8>,
+}
+
+/// root (unconstrained) -> intermediate (pathLen `limit`) -> [sub-CA ->] leaf.
+fn chain_with_path_len(limit: Option<u8>, sub_ca: bool) -> Limited {
+    let (root_params, root_key) = ca(&unique("wtls test root"), true);
+    let root = root_params.self_signed(&root_key).unwrap();
+
+    let mut int_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    int_params.is_ca = IsCa::Ca(match limit {
+        Some(limit) => BasicConstraints::Constrained(limit),
+        None => BasicConstraints::Unconstrained,
+    });
+    int_params
+        .distinguished_name
+        .push(DnType::CommonName, unique("wtls path-len intermediate"));
+    int_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let int_key = KeyPair::generate().unwrap();
+    let intermediate = int_params.signed_by(&int_key, &root, &root_key).unwrap();
+
+    let (sub_params, sub_key) = ca(&unique("wtls sub-CA"), true);
+    let sub = sub_params
+        .signed_by(&sub_key, &intermediate, &int_key)
+        .unwrap();
+
+    let leaf_params = CertificateParams::new(vec![HOST.to_string()]).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = if sub_ca {
+        leaf_params.signed_by(&leaf_key, &sub, &sub_key).unwrap()
+    } else {
+        leaf_params
+            .signed_by(&leaf_key, &intermediate, &int_key)
+            .unwrap()
+    };
+
+    Limited {
+        roots: Roots::from_certs([root.der().to_vec()]).unwrap(),
+        leaf: leaf.der().to_vec(),
+        sub: sub.der().to_vec(),
+        intermediate: intermediate.der().to_vec(),
+        root: root.der().to_vec(),
+    }
+}
