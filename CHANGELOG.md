@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.1.2 — 2026-12-17
+
+A patch release, and the second to carry a security fix: the client could reach
+`Established` with a server it never authenticated, because a server that sent
+no certificate, or a chain with no proof of the leaf key, was believed. The rest
+is `pathLenConstraint` being read rather than assumed.
+
+### Security
+
+- A server that sends no `Certificate`, or sends a chain and omits
+  `CertificateVerify`, can no longer reach `Established`. Every handshake message
+  was dispatched the moment it arrived and the server's `Finished` was accepted
+  on the strength of a set suite alone, so a server could send `ServerHello`,
+  `EncryptedExtensions` and `Finished`, never a certificate, and the verifier was
+  never called — neither the chain nor the hostname was checked — while a copied
+  public certificate with no `CertificateVerify` established the same way. The
+  server's half of the handshake is now an explicit order: `ServerHello`, then
+  `EncryptedExtensions`, then `Certificate`, which the verifier must accept, then
+  `CertificateVerify`, whose signature must verify, then `Finished`, and nothing
+  else. Each violation is fatal with its own alert, so a host can tell them
+  apart: a missing `Certificate` is `116`, a missing `CertificateVerify` is `40`,
+  a `CertificateVerify` before any certificate is `47`, and a message out of
+  order or repeated is `10`.
+- A client that had entered a fatal state can no longer be walked back to
+  `Established`. It used to accept input after it had failed, so a later,
+  well-ordered run of messages moved `Failed` to `Established`; a failed client
+  now refuses further input and keeps the reason it failed.
+
+### Fixed
+
+- `pathLenConstraint` is enforced in `check_issuer`. The issuer had to be a CA,
+  but how much authority that CA had been given was never read: a CA issued with
+  `pathLenConstraint = 0` could sign another CA and every leaf below that sub-CA
+  verified, which RFC 5280 §6.1.4(i) forbids and every browser refuses. The
+  issuer now counts the non-self-issued intermediate certificates between it and
+  the leaf and refuses a chain longer than the constraint allows.
+
+The OLI-112 reproducers are in `tests/handshake_order.rs`: the two handshakes
+that reached `Established` must now fail, each with the error it produces.
+OLI-113's is in `tests/chain.rs`, beside the two chains at and below the limit
+that must keep verifying, so the check cannot pass by refusing everything. Both
+came in with getwtp/wtls#22.
+
+The `wts_*` ABI did not change: no export was added, removed or re-signed, and
+nothing a host passes in means something new.
+
 ## 0.1.1 — 2026-12-15
 
 A patch release, and the first one to carry a security fix: an OCSP staple was
