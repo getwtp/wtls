@@ -4,6 +4,12 @@
 //! `content || content_type || zero padding`. The padding is what hides the
 //! length of a small message, and it is why a reader strips trailing zeros
 //! rather than trusting the last byte to be the type.
+//!
+//! What a record may be is decided by the phase the handshake has reached, and
+//! the phase is a state that is set, never a question asked of the tables: a
+//! reader that infers it from "there are no keys yet, so the body is plaintext"
+//! hands every outer type back to the caller, which is how seven bytes of
+//! application data became the head of an HTTPS response in 0.1.2.
 
 use aes_gcm::aead::{generic_array::GenericArray, Aead, KeyInit, Payload};
 use aes_gcm::Aes128Gcm;
@@ -21,33 +27,91 @@ pub const APPLICATION: u8 = 23;
 pub const RECORD_OVERHEAD: usize = 5;
 const MAX_PLAINTEXT: usize = 16384;
 
+/// RFC 8446 §5.1 names `unexpected_message` for a record whose type the phase
+/// does not allow, so the phase gate uses that code rather than one of its own;
+/// each violation has its own message, and no other path here produces them.
+const UNEXPECTED_MESSAGE: u8 = 10;
+
 /// One direction's protection state. `seq` counts records, not bytes, and is
-/// never reset for the life of the connection.
+/// never reset for the life of the connection except by a `KeyUpdate`, which
+/// starts a new generation at zero (RFC 8446 §4.6.3).
 struct Direction {
     keys: TrafficKeys,
     seq: u64,
 }
 
+impl Direction {
+    fn new(keys: TrafficKeys) -> Self {
+        Self { keys, seq: 0 }
+    }
+
+    fn update(&mut self) {
+        self.keys = self.keys.next();
+        self.seq = 0;
+    }
+}
+
+/// What the read side may accept, as one state rather than two fields that can
+/// drift apart.
+///
+/// 0.1.2 asked whether the read table happened to hold keys and, when it did
+/// not, believed the body of every outer type was plaintext. That is the same
+/// inference from emptiness the Certificate ordering fix removed from the
+/// handshake in the same release: an empty table is not a statement about the
+/// protocol, it is an absence.
+enum Read {
+    /// Before the ServerHello derives keys. RFC 8446 §5.1 allows exactly three
+    /// record types here: handshake, alert, and a middlebox ChangeCipherSpec.
+    Cleartext,
+    /// The server's flight, under keys from its key share.
+    Handshake(Direction),
+    /// The connection, under the application keys from the server's Finished.
+    Application(Direction),
+}
+
 /// The record layer: what is read and written, with or without keys.
 pub struct Records {
-    read: Option<Direction>,
+    read: Read,
     write: Option<Direction>,
 }
 
 impl Records {
     pub fn new() -> Self {
         Self {
-            read: None,
+            read: Read::Cleartext,
             write: None,
         }
     }
 
-    pub fn install_read(&mut self, keys: TrafficKeys) {
-        self.read = Some(Direction { keys, seq: 0 });
+    /// Read keys from the ServerHello's key share, and the phase that says so.
+    pub fn install_handshake_read(&mut self, keys: TrafficKeys) {
+        self.read = Read::Handshake(Direction::new(keys));
+    }
+
+    /// Read keys from the server's Finished, and the phase that says so.
+    pub fn install_application_read(&mut self, keys: TrafficKeys) {
+        self.read = Read::Application(Direction::new(keys));
     }
 
     pub fn install_write(&mut self, keys: TrafficKeys) {
-        self.write = Some(Direction { keys, seq: 0 });
+        self.write = Some(Direction::new(keys));
+    }
+
+    /// The next generation of read keys, after a `KeyUpdate`.
+    pub fn update_read(&mut self) {
+        match &mut self.read {
+            // A `KeyUpdate` is post-handshake, and the state machine refuses it
+            // before then, so there is never a secret here to update.
+            Read::Cleartext => {}
+            Read::Handshake(direction) | Read::Application(direction) => direction.update(),
+        }
+    }
+
+    /// The next generation of write keys, after answering a `KeyUpdate`.
+    pub fn update_write(&mut self) {
+        if let Some(direction) = self.write.as_mut() {
+            direction.update();
+        }
     }
 
     pub fn encrypted(&self) -> bool {
@@ -122,8 +186,26 @@ impl Records {
         let used = RECORD_OVERHEAD + len;
         let outer = input[0];
 
-        let Some(direction) = self.read.as_mut() else {
-            return Ok(Some((outer, body.to_vec(), used)));
+        let direction = match &mut self.read {
+            Read::Cleartext => {
+                // No key exists to authenticate this, and no phase permits it:
+                // application data may only follow a Finished. Handing its body
+                // back is what let a relay prefix bytes to any response.
+                if outer == APPLICATION {
+                    return Err(Error::new(
+                        UNEXPECTED_MESSAGE,
+                        "application data before the handshake has keys",
+                    ));
+                }
+                if outer == HANDSHAKE || outer == ALERT || outer == CHANGE_CIPHER_SPEC {
+                    return Ok(Some((outer, body.to_vec(), used)));
+                }
+                return Err(Error::new(
+                    UNEXPECTED_MESSAGE,
+                    "unexpected record type before the handshake",
+                ));
+            }
+            Read::Handshake(direction) | Read::Application(direction) => direction,
         };
         // A middlebox-compatibility ChangeCipherSpec arrives in the clear even
         // after keys are installed, and means nothing to a 1.3 client.

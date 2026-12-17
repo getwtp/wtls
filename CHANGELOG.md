@@ -1,5 +1,107 @@
 # Changelog
 
+## 0.1.3 — 2026-12-17
+
+A patch release, and the third to carry a security fix. **It was graded high and
+regraded critical**, and it is the first whose damage is to integrity rather than
+to authentication: a certificate still proved which server answered, and the
+answer could still be written by someone else.
+
+### Security
+
+- **An `application_data` record sent before the ServerHello was delivered as the
+  beginning of the response, and it survived a verified handshake.** Before read
+  keys exist, `Records::open` returned the body of *every* outer type as
+  plaintext, because it asked whether the read table was empty; `Client::record`
+  then dispatched on that outer type with no phase check. Seven bytes —
+  `17 03 03 00 02 68 69` — fed before the handshake were queued as application
+  data and came out of `take_app` / `wts_read` at the head of the response, after
+  the certificate chain and the server's `Finished` had both been verified. On
+  the browser path the peer is reached through the relay, so anyone with the
+  relay's leg — the relay itself included — could prefix arbitrary bytes to any
+  HTTPS response. Nothing about the origin was impersonated: every check this
+  crate performs still passed, and that is the problem, because authentication
+  says who spoke while integrity is what makes the bytes theirs. Nadia graded the
+  finding **high** for its exploitability; the release owner regraded it
+  **critical** for its impact, and this entry states that regrade rather than
+  applying it quietly.
+- Records are now gated by an **explicit phase**, not by which table happens to
+  be empty. `record::Read` is `Cleartext`, `Handshake` or `Application`; it moves
+  only where the state machine moves it, and a reader that finds it `Cleartext`
+  accepts exactly `handshake`, `alert` and the middlebox `change_cipher_spec`.
+  Anything else — `application_data` above all — is fatal with alert `10`
+  (`unexpected_message`, which RFC 8446 §5.1 names for a record type the current
+  phase forbids) and never reaches the application queue. This is the same
+  discipline as the Certificate ordering fix in 0.1.2, and for the same reason:
+  inferring a protocol state from an empty collection is how both of them
+  happened. Every post-key path is unchanged: encrypted `application_data`
+  carrying handshake or application content, cleartext `change_cipher_spec` after
+  the keys, and alerts at any point.
+
+  The trap and the pass, the same seven bytes, the same hand-written server, over
+  the harness that `tests/record_phase.rs` commits (the scratch probe prints what
+  the committed test, `injected_bytes_do_not_survive_a_verified_handshake`,
+  asserts):
+
+  ```
+  # tag v0.1.2
+  injected  -> 17 03 03 00 02 68 69
+  feed      -> Ok(())
+  state     -> Handshaking
+  handshake -> Ok(())
+  state     -> Established
+  verified  -> 1 certificate(s) accepted by the verifier
+  response  -> Ok(())
+  app queue -> "hithe real response"
+
+  # 0.1.3
+  injected  -> 17 03 03 00 02 68 69
+  feed      -> Err(alert 10, "application data before the handshake has keys")
+  state     -> Failed
+  handshake -> Err(alert 10, "application data before the handshake has keys")
+  state     -> Failed
+  verified  -> 0 certificate(s) accepted by the verifier
+  response  -> Err(alert 10, "application data before the handshake has keys")
+  app queue -> ""
+  ```
+
+  `record::Records::install_read` is now `install_handshake_read` and
+  `install_application_read`: the phase is an argument the caller states, not one
+  the record layer infers.
+
+### Fixed
+
+- The application queue has a cap — `APP_QUEUE_CAP`, 8 MiB — and reaching it is
+  fatal (alert `80`, `internal_error`) instead of growth. Before the phase gate,
+  a peer with no keys at all could make the client retain 33,553,920 bytes with
+  no error and no keys derived (getwtp/wtls#28); with the gate that flood is
+  refused at its first record and retains nothing, and this is the bound that
+  holds if anything ever reaches the queue too fast for the host to read it. The
+  handshake reassembly buffer is left where it is: it is bounded by the 24-bit
+  message length at ~16 MiB, and what that costs is getwtp/wtls#27's to answer.
+- Data received after the peer's `close_notify` is ignored (RFC 8446 §6.1)
+  instead of being delivered through `take_app` on a connection that is already
+  closed. It is not decrypted either, so a record that would fail authentication
+  cannot turn `Closed` into `Failed` (getwtp/wtls#30).
+- A `KeyUpdate` is honoured rather than fatal. It used to fall through to
+  `unexpected handshake message`, so a server rotating its keys — which is what
+  servers do on a long-lived connection — ended a healthy session. The read keys
+  now advance from the traffic secret (`TrafficKeys` carries the secret it was
+  expanded from, since a key and an IV cannot be turned back into one), the
+  sequence number starts again at zero, and a request to reciprocate is answered
+  with a `KeyUpdate` of our own before any more application data is sent, with our
+  write keys advancing after it (getwtp/wtls#31).
+
+The reproducers are in `tests/record_phase.rs`: the seven bytes above, the same
+bytes followed by a complete verified handshake, the ABI refusing the feed, the
+32 MiB flood, the queue cap, data after `close_notify`, and both shapes of
+`KeyUpdate` — beside the two cases that must keep working (a verified handshake
+with nothing injected, and a middlebox `change_cipher_spec` after the keys), so
+the gate cannot pass by refusing everything.
+
+The `wts_*` ABI did not change: no export was added, removed or re-signed, and
+nothing a host passes in means something new.
+
 ## 0.1.2 — 2026-12-17
 
 A patch release, and the second to carry a security fix: the client could reach

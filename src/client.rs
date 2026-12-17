@@ -9,12 +9,20 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::handshake::{self, CLIENT_HELLO, FINISHED, SERVER_HELLO};
+use crate::handshake::{self, CLIENT_HELLO, FINISHED, KEY_UPDATE, SERVER_HELLO};
 use crate::keys::{Hash, Schedule};
-use crate::record::{Records, ALERT, APPLICATION, HANDSHAKE};
+use crate::record::{Records, ALERT, APPLICATION, CHANGE_CIPHER_SPEC, HANDSHAKE};
 use crate::suite::Suite;
 use crate::verify::{self, Verifier};
 use crate::Error;
+
+/// How much plaintext the client will hold for a host that has not read it.
+///
+/// The queue exists between a `feed` and the host's `take_app`, so this is more
+/// than a feed's worth of records by two orders of magnitude: 512 records of
+/// the largest legal size. It is a bound, not a buffer size, and reaching it is
+/// the client giving up rather than growing while nothing reads it.
+pub const APP_QUEUE_CAP: usize = 8 * 1024 * 1024;
 
 /// Where randomness and the clock come from. The browser supplies both from
 /// JavaScript; a test supplies them from the OS.
@@ -211,6 +219,14 @@ impl Client {
 
     /// One record, if a whole one is buffered. `false` means "not yet".
     fn record(&mut self) -> Result<bool, Error> {
+        if self.state == State::Closed {
+            // RFC 8446 §6.1: everything after a closure alert is ignored. It is
+            // not decrypted either — nothing it says can matter, and a record
+            // that failed authentication must not turn a closed connection into
+            // a failed one.
+            self.input.clear();
+            return Ok(false);
+        }
         if !Records::is_complete(&self.input) {
             return Ok(false);
         }
@@ -223,7 +239,12 @@ impl Client {
                 self.messages.extend_from_slice(&body);
                 self.drain_messages()?;
             }
-            APPLICATION => self.app.extend_from_slice(&body),
+            APPLICATION => {
+                if self.app.len() + body.len() > APP_QUEUE_CAP {
+                    return Err(Error::new(80, "the application queue is over its cap"));
+                }
+                self.app.extend_from_slice(&body)
+            }
             ALERT => {
                 // Two bytes: the level, then the description. Only the
                 // description says what happened, and close_notify is the
@@ -241,7 +262,7 @@ impl Client {
                     return Err(error);
                 }
             }
-            20 => {}
+            CHANGE_CIPHER_SPEC => {}
             _ => return Err(Error::new(10, "unexpected record type")),
         }
         Ok(true)
@@ -274,6 +295,7 @@ impl Client {
             handshake::CERTIFICATE_VERIFY => self.on_certificate_verify(message, body),
             FINISHED => self.on_finished(message, body),
             handshake::NEW_SESSION_TICKET => self.on_new_session_ticket(),
+            KEY_UPDATE => self.on_key_update(body),
             _ => Err(Error::new(10, "unexpected handshake message")),
         }
     }
@@ -304,7 +326,7 @@ impl Client {
             .schedule
             .handshake(shared.as_bytes(), &transcript, hello.suite);
         self.records.install_write(client);
-        self.records.install_read(server);
+        self.records.install_handshake_read(server);
         self.suite = Some(hello.suite);
         self.phase = Phase::AwaitingEncryptedExtensions;
         Ok(())
@@ -386,6 +408,32 @@ impl Client {
         Ok(())
     }
 
+    /// RFC 8446 §4.6.3: the server may rotate its keys at any time after the
+    /// handshake, and this client used to treat that as a protocol error — a
+    /// server doing the right thing ended a healthy connection. The read keys
+    /// advance here; a request to reciprocate is answered before any more
+    /// application data is sent, and our write keys advance after it is sent.
+    fn on_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
+        if self.phase != Phase::Complete {
+            return Err(Error::new(10, "KeyUpdate before the handshake finished"));
+        }
+        let request = match body {
+            [request] => *request,
+            _ => return Err(Error::new(50, "a KeyUpdate is one byte")),
+        };
+        self.records.update_read();
+        match request {
+            0 => Ok(()),
+            1 => {
+                let update = handshake::message(KEY_UPDATE, &[0]);
+                self.records.seal(HANDSHAKE, &update, &mut self.output)?;
+                self.records.update_write();
+                Ok(())
+            }
+            _ => Err(Error::new(47, "KeyUpdate with an unknown request")),
+        }
+    }
+
     /// The server's Finished is the end of authentication, so this is where the
     /// client refuses a handshake that never authenticated the peer: no
     /// certificate, a certificate the verifier refused, or no proof that the
@@ -419,7 +467,7 @@ impl Client {
         self.transcript.update(&reply);
         self.records.seal(HANDSHAKE, &reply, &mut self.output)?;
         self.records.install_write(client);
-        self.records.install_read(server);
+        self.records.install_application_read(server);
         self.phase = Phase::Complete;
         self.state = State::Established;
         Ok(())
