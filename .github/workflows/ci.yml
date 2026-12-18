@@ -26,12 +26,27 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo build --release --target wasm32-unknown-unknown
+      - name: Build the wasm, and take its name map out of the build
+        env:
+          RUSTFLAGS: -C link-arg=--keep-section=name
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-unknown-unknown
+          mkdir -p dist
+          node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtls.wasm dist/wtls.wasm dist/wtls.names.json
+          node tools/wasm-names.mjs probe dist/wtls.wasm dist/wtls.names.json --call wts_dealloc --args 268435440,16
+      - name: Keep the pair where a maintainer can fetch it
+        uses: actions/upload-artifact@v4
+        with:
+          name: wtls-names
+          path: dist/
+          if-no-files-found: error
+
       - name: Hold the wasm to its budget
-        run: node size.mjs
+        run: node size.mjs dist/wtls.wasm
 
   release:
-    name: publish wtls.wasm for the tag
+    name: publish wtls.wasm and wtls.names.json for the tag
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: ubuntu-latest
@@ -41,10 +56,85 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target wasm32-unknown-unknown
-      - name: Attach the wasm to the release
+      - name: Record the toolchain before building with it
+        run: |
+          {
+            echo "### Build environment"
+            echo '```'
+            rustup show active-toolchain
+            rustc -Vv
+            echo
+            if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+              echo "toolchain file:"
+              cat rust-toolchain.toml rust-toolchain 2>/dev/null || true
+            else
+              echo "toolchain file: none, the job uses the rustup default named above"
+            fi
+            echo
+            echo "cargo build --release --target wasm32-unknown-unknown"
+            echo "RUSTFLAGS=-C link-arg=--keep-section=name"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build, take the name map out of the build, and prove a trap resolves
+        env:
+          RUSTFLAGS: -C link-arg=--keep-section=name
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo build --release --target wasm32-unknown-unknown
+          node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtls.wasm dist/wtls.wasm dist/wtls.names.json
+          node tools/wasm-names.mjs probe dist/wtls.wasm dist/wtls.names.json --call wts_dealloc --args 268435440,16
+      - name: Attach the wasm, its name map, and what built them
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "Built from the tag by CI." 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" target/wasm32-unknown-unknown/release/wtls.wasm --clobber
+          set -euo pipefail
+          notes="$(mktemp)"
+          version="${GITHUB_REF_NAME#v}"
+          {
+            echo "Built from the tag by CI."
+            echo
+            awk -v v="$version" '
+              { mine = (index($0, "## " v) == 1) && (substr($0, 4 + length(v), 1) !~ /[0-9]/) }
+              mine { inside = 1 }
+              inside && /^## / && !mine { exit }
+              inside { print }
+            ' CHANGELOG.md
+            echo
+            echo "## Build"
+            echo
+            echo "- rustc: \`$(rustc -V)\`"
+            echo "- toolchain in force: \`$(rustup show active-toolchain | cut -d' ' -f1)\`$( [ -f rust-toolchain.toml ] || [ -f rust-toolchain ] && echo ", from this repository's toolchain file" || echo ", no toolchain file in this repository")"
+            echo "- flags: \`cargo build --release --target wasm32-unknown-unknown\` with \`RUSTFLAGS=-C link-arg=--keep-section=name\`"
+            echo "- module: $(node -e 'const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`${m.functions} functions (${m.imports} imported), ${m.named} named, name section ${m.name_section_in_module ? "kept in the module" : "published as the sibling map only"}`)' dist/wtls.names.json)"
+            echo
+            echo '```'
+            rustc -Vv
+            echo '```'
+            echo
+            echo "## Assets"
+            echo
+            echo "| asset | bytes | sha256 |"
+            echo "|---|---|---|"
+            for f in dist/wtls.wasm dist/wtls.names.json; do
+              printf '| `%s` | %s | `%s` |\n' "$(basename "$f")" "$(wc -c <"$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
+            done
+            echo
+            echo "## Reading a trap"
+            echo
+            echo "A trap names a function index and nothing else, because the module is"
+            echo "stripped: \`RuntimeError: unreachable at wasm://wasm/00266d6e:wasm-function[1701]\`."
+            echo "\`wtls.names.json\` is the build's own answer for that index — taken from the"
+            echo "same compiler run as the bytes above, and only valid for the sha256 beside it:"
+            echo
+            echo '```sh'
+            echo "node tools/wasm-names.mjs resolve wtls.names.json 1701"
+            echo '```'
+          } >"$notes"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME already exists; documenting the build on it"
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/wtls.wasm dist/wtls.names.json --clobber

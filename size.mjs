@@ -9,9 +9,11 @@ import { fileURLToPath } from "node:url";
 
 const BUDGET = 640 * 1024;
 
-const wasm = fileURLToPath(
-  new URL("./target/wasm32-unknown-unknown/release/wtls.wasm", import.meta.url),
-);
+// The release publishes the module with its name section taken out, so the gate
+// is run on that file; with no argument it measures the plain build.
+const wasm = process.argv[2]
+  ? process.argv[2]
+  : fileURLToPath(new URL("./target/wasm32-unknown-unknown/release/wtls.wasm", import.meta.url));
 
 const kib = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 
