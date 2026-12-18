@@ -35,6 +35,13 @@ jobs:
           mkdir -p dist
           node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtls.wasm dist/wtls.wasm dist/wtls.names.json
           node tools/wasm-names.mjs probe dist/wtls.wasm dist/wtls.names.json --call wts_dealloc --args 268435440,16
+      - name: Keep the pair where a maintainer can fetch it
+        uses: actions/upload-artifact@v4
+        with:
+          name: wtls-names
+          path: dist/
+          if-no-files-found: error
+
       - name: Hold the wasm to its budget
         run: node size.mjs dist/wtls.wasm
 
