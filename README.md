@@ -140,6 +140,37 @@ scope decision, not a size one, so it stays.
 `node browser/size.mjs` fails the browser job when the wasm grows past
 **640 KiB**. The number is a decision: raising it is a commit that says why.
 
+## Reading a trap
+
+A trap thrown by the released module names an index and stops there, because
+the module is stripped:
+
+    RuntimeError: unreachable at wasm://wasm/00266d6e:wasm-function[1701]
+
+Every release publishes `wtls.names.json` beside `wtls.wasm`: the function
+index to symbol mapping of the build that produced those exact bytes.
+
+```sh
+node tools/wasm-names.mjs resolve wtls.names.json 1701
+```
+
+The map is only valid for the module it was taken from. Function indices move
+when the compiler, the flags or the crate's own code move, so a map from
+another build is not approximately right, it is wrong: `probe` refuses a map
+whose `sha256` is not the module's. The release job proves the mechanism on
+every tag by trapping `wts_dealloc` on purpose and resolving the frames the
+runtime reports.
+
+The section is not shipped inside the binary: measured on this crate it is
+**243.8 KiB of a 612.5 KiB module**, 40% of it, against the 640 KiB budget. The
+build is made with `RUSTFLAGS=-C link-arg=--keep-section=name`, the map is read
+out of the linker's output, and the section is then removed, which leaves the
+published bytes identical to the profile's own stripped build — same sha256,
+measured, because keeping the section at link time does not change the code.
+
+Names are the symbols the linker emitted: plain for the `wts_*` ABI, Rust v0
+mangled for generic and monomorphised code, which `rustfilt` demangles.
+
 ## Revocation
 
 The client asks for a stapled OCSP response — `status_request` in the

@@ -22,6 +22,8 @@ cargo clippy --all-targets       # must be clean; clippy::all is denied
 cargo fmt --check
 cargo build --release --target wasm32-unknown-unknown
 node size.mjs                    # the wasm against its 640 KiB budget
+node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtls.wasm dist/wtls.wasm dist/wtls.names.json
+node tools/wasm-names.mjs probe dist/wtls.wasm dist/wtls.names.json --call wts_dealloc --args 268435440,16
 ```
 
 `rustls` is a dev-dependency and only a test oracle: it is the server the tests
@@ -42,3 +44,8 @@ talk to, never the client this crate ships.
 5. **Commits**: imperative subject under ~70 characters, body explains why,
    always pushed. Tags `v*` publish `wtls.wasm` as a release asset, which is
    what consumers pin.
+6. **A release names its functions and its compiler.** `wtls.names.json` ships
+   beside `wtls.wasm`, and the release body carries the `rustc -Vv`, the
+   toolchain in force, the flags and every asset's sha256. A trap names an index
+   the binary cannot resolve, and a binary whose compiler is unrecorded cannot
+   be rebuilt; both make a release unanswerable.
