@@ -140,6 +140,39 @@ scope decision, not a size one, so it stays.
 `node browser/size.mjs` fails the browser job when the wasm grows past
 **640 KiB**. The number is a decision: raising it is a commit that says why.
 
+## Rebuilding a release
+
+The compiler is pinned in [rust-toolchain.toml](rust-toolchain.toml): rustup
+installs that version, `clippy`, `rustfmt` and `wasm32-unknown-unknown` on the
+first `cargo` command, and CI refuses to build on any other. `v0.1.3` is
+**629,595 bytes**, sha256
+`1ca35446013a93c68e4991257422bedbe7a9d4f22d297d96659079b4b27f09b6`, and three
+commands at the tag rebuild it:
+
+```sh
+git checkout v0.1.3 && git checkout main -- tools/wasm-names.mjs   # this tag predates the map tool
+CARGO_HOME=/home/runner/.cargo RUSTFLAGS="-C link-arg=--keep-section=name" cargo build --release --target wasm32-unknown-unknown
+node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtls.wasm dist/wtls.wasm dist/wtls.names.json && sha256sum dist/wtls.wasm
+```
+
+`sha256sum` must print the digest above. The inputs that decide the bytes, each
+one measured by changing it alone:
+
+- **rustc 1.100.1**, the pin and the `rustc -Vv` in every release body. Any
+  other compiler is a different module.
+- **target and profile**: `wasm32-unknown-unknown` and `Cargo.toml`'s
+  `[profile.release]`. `--keep-section=name` does not change the code — it keeps
+  the name section so the map can be read out of the linker's output, and `emit`
+  removes it again, which is why the published bytes are the profile's own
+  stripped build.
+- **host** `x86_64-unknown-linux-gnu`: the same rustc on Windows embeds
+  `\`-separated source paths in panic messages where this module has `/`, which
+  is 627,230 bytes and a different digest.
+- **`CARGO_HOME=/home/runner/.cargo`**: the module carries the absolute path its
+  dependencies were compiled from, in their panic messages, so the registry has
+  to sit where CI's does. With it set, the rebuild reproduces the asset from any
+  working directory; without it the module is 480 bytes smaller.
+
 ## Reading a trap
 
 A trap thrown by the released module names an index and stops there, because
